@@ -712,8 +712,9 @@ fetch_subscription() {
       curl_exit=0
       used_profile="$fetch_profile"
       break
+    else
+      curl_exit="$?"
     fi
-    curl_exit="$?"
   done
 
   if [ "${curl_exit:-0}" -ne 0 ] 2>/dev/null; then
@@ -1288,6 +1289,40 @@ apply_podkop_config() {
   enabled_links="$(
     jq -r '.servers[] | select(.excluded != true and (.unsupported // false) != true and (.transport // "") != "xhttp") | .url' "$PARSED_FILE"
   )"
+  if [ "${1:-}" = "--skip-unchanged" ]; then
+    local refresh_reason="" refresh_live refresh_list refresh_delimiter
+    if [ -z "$enabled_links" ]; then
+      # A downloaded feed can parse successfully but contain no usable links.
+      refresh_reason="no_usable_links"
+    # UCI list values are ordered. Read them with a newline delimiter so the
+    # comparison uses the same representation as the parsed URI list.
+    elif has_uci && has_podkop_service && has_podkop_cmd &&
+      [ "$("$UCI_BIN" -q get "podkop.${section_name}.connection_type")" = "proxy" ] &&
+      [ "$("$UCI_BIN" -q get "podkop.${section_name}.proxy_config_type")" = "urltest" ] &&
+      [ -z "$("$UCI_BIN" -q get "podkop.${section_name}.proxy_string" 2>/dev/null || true)" ]; then
+      refresh_delimiter='
+'
+      if refresh_list="$("$UCI_BIN" -q -d "$refresh_delimiter" get "podkop.${section_name}.urltest_proxy_links")" &&
+        [ "$refresh_list" = "$enabled_links" ] &&
+        refresh_live="$(podkop_exec clash_api get_proxies 2>/dev/null)" &&
+        [ -n "$desired_proxy" ] &&
+        printf '%s\n' "$refresh_live" | jq -e --arg target "$desired_proxy" \
+          '.proxies["main-out"].now == $target' >/dev/null 2>&1; then
+        refresh_reason="unchanged"
+      fi
+    fi
+
+    if [ -n "$refresh_reason" ]; then
+      jq -n --arg reason "$refresh_reason" \
+        --argjson updated_at "$(date +%s)" \
+        '{applied:false, skipped:true, reason:$reason, updated_at:$updated_at}' \
+        > "$PODKOP_APPLY_RESULT_FILE"
+      log_msg "Podkop refresh skipped: $refresh_reason"
+      cat "$PODKOP_APPLY_RESULT_FILE"
+      return 0
+    fi
+  fi
+
   live_apply='{}'
 
   if has_uci; then
