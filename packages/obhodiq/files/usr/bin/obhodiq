@@ -50,7 +50,7 @@ run_refresh() {
 }
 
 run_refresh_apply() {
-  fetch_subscription && parse_subscription && apply_podkop_config
+  fetch_subscription && parse_subscription && apply_podkop_config --skip-unchanged
 }
 
 run_select_best_apply() {
