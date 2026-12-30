@@ -133,6 +133,13 @@ case "$cmd" in
     }
     set_manager_lang "$2"
     ;;
+  set-podkop-section-name)
+    [ $# -ge 2 ] || {
+      log_msg "usage: obhodiq set-podkop-section-name <section-name>"
+      exit 1
+    }
+    set_podkop_section_name "$2"
+    ;;
   set-active)
     [ $# -ge 2 ] || {
       log_msg "usage: obhodiq set-active <server-id>"
@@ -216,6 +223,7 @@ Usage:
   obhodiq set-enabled-map <json>
   obhodiq set-disabled-ids <csv>
   obhodiq set-lang <en|ru>
+  obhodiq set-podkop-section-name <section-name>
   obhodiq set-mode <auto|manual>
   obhodiq set-active <server-id>
   obhodiq set-group <server-id> <group>

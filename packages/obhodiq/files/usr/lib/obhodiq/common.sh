@@ -105,6 +105,30 @@ config_set() {
     "$CONFIG_NAME" "$section" "$option" "$escaped_value" "$CONFIG_NAME" | "$UCI_BIN" -q batch
 }
 
+get_podkop_section_name() {
+  section_name="$(config_get main podkop_section_name 'main')"
+  case "$section_name" in
+    ''|*[!A-Za-z0-9_-]*) section_name="main" ;;
+  esac
+  printf '%s\n' "$section_name"
+}
+
+set_podkop_section_name() {
+  section_name="$1"
+  case "$section_name" in
+    ''|*[!A-Za-z0-9_-]*)
+      log_msg "invalid Podkop section name: $section_name"
+      return 1
+      ;;
+  esac
+  [ "${#section_name}" -le 64 ] || {
+    log_msg "Podkop section name is too long"
+    return 1
+  }
+  config_set main podkop_section_name "$section_name"
+  log_msg "Podkop section name set: $section_name"
+}
+
 require_jq() {
   command -v jq >/dev/null 2>&1 || {
     log_msg "jq is required"

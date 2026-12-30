@@ -81,6 +81,7 @@ enabled="$(get_query_value enabled)"
 enabled_map="$(get_query_value enabled_map)"
 disabled_ids="$(get_query_value disabled_ids)"
 lang="$(get_query_value lang)"
+podkop_section_name="$(get_query_value podkop_section_name)"
 
 id="$(urldecode "$id")"
 mode="$(urldecode "$mode")"
@@ -91,6 +92,7 @@ enabled="$(urldecode "$enabled")"
 enabled_map="$(urldecode "$enabled_map")"
 disabled_ids="$(urldecode "$disabled_ids")"
 lang="$(urldecode "$lang")"
+podkop_section_name="$(urldecode "$podkop_section_name")"
 
 echo "Content-Type: application/json"
 echo ""
@@ -132,6 +134,9 @@ case "$cmd" in
     ;;
   set-lang)
     /usr/bin/obhodiq set-lang "$lang"
+    ;;
+  set-podkop-section-name)
+    /usr/bin/obhodiq set-podkop-section-name "$podkop_section_name"
     ;;
   set-mode)
     /usr/bin/obhodiq set-mode "$mode"
