@@ -121,7 +121,7 @@ set_podkop_section_name() {
       return 1
       ;;
   esac
-  [ "\${#section_name}" -le 64 ] || {
+  [ "${#section_name}" -le 64 ] || {
     log_msg "Podkop section name is too long"
     return 1
   }
