@@ -1891,6 +1891,9 @@ return view.extend({
             state.data.podkop_section_name = sectionName;
           }
           setInfo(t('saved'), false);
+          return requestCommand('apply-podkop', {});
+        })
+        .then(function () {
           return refresh();
         })
         .catch(function (e) {
