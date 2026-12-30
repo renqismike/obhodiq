@@ -221,6 +221,7 @@ print_status() {
   manager_lang="$(get_manager_lang)"
   active_group="$(config_get main active_group 'default')"
   configured_selection_mode="$(config_get main selection_mode 'auto')"
+  podkop_section_name="$(get_podkop_section_name)"
   subscription_error='{}'
   if [ -f "$ERROR_FILE" ]; then
     subscription_error="$(cat "$ERROR_FILE" 2>/dev/null || printf '{}')"
@@ -242,10 +243,10 @@ print_status() {
       live_raw="$(podkop_exec clash_api get_proxies 2>/dev/null || true)"
       if printf '%s' "$live_raw" | jq -e '.proxies' >/dev/null 2>&1; then
         live_proxies="$(printf '%s' "$live_raw" | jq '.proxies')"
-        main_out_now="$(printf '%s' "$live_raw" | jq -r '.proxies["main-out"].now // empty')"
-        urltest_now="$(printf '%s' "$live_raw" | jq -r '.proxies["main-urltest-out"].now // empty')"
+        main_out_now="$(printf '%s' "$live_raw" | jq -r --arg group "${podkop_section_name}-out" '.proxies[$group].now // empty')"
+        urltest_now="$(printf '%s' "$live_raw" | jq -r --arg group "${podkop_section_name}-urltest-out" '.proxies[$group].now // empty')"
         resolved_tag="$main_out_now"
-        [ "$resolved_tag" = "main-urltest-out" ] && resolved_tag="$urltest_now"
+        [ "$resolved_tag" = "${podkop_section_name}-urltest-out" ] && resolved_tag="$urltest_now"
         if [ -n "$resolved_tag" ]; then
           resolved_id="$(jq -r --arg tag "$resolved_tag" '
             first((.enabled_servers // [])[]? | select(.tag == $tag) | .id) // empty
@@ -264,7 +265,7 @@ print_status() {
   fi
 
   if [ -n "$main_out_now" ]; then
-    if [ "$main_out_now" = "main-urltest-out" ]; then
+    if [ "$main_out_now" = "${podkop_section_name}-urltest-out" ]; then
       selection_mode="auto"
     else
       selection_mode="manual"
@@ -278,7 +279,7 @@ print_status() {
   enabled_runtime_count="$(
     jq -r '(.enabled_servers // []) | length' "$PODKOP_FILE" 2>/dev/null || printf '0'
   )"
-  if [ "${enabled_runtime_count:-0}" -le 0 ] 2>/dev/null || { [ "$main_out_now" = "main-urltest-out" ] && [ -z "${urltest_now:-}" ]; }; then
+  if [ "${enabled_runtime_count:-0}" -le 0 ] 2>/dev/null || { [ "$main_out_now" = "${podkop_section_name}-urltest-out" ] && [ -z "${urltest_now:-}" ]; }; then
     active_id=''
     main_out_now=''
     urltest_now=''
@@ -306,6 +307,7 @@ print_status() {
     --arg selection_mode "$selection_mode" \
     --arg configured_active_id "$configured_active_id" \
     --arg configured_selection_mode "$configured_selection_mode" \
+    --arg podkop_section_name "$podkop_section_name" \
     --arg main_out_now "$main_out_now" \
     --arg urltest_now "$urltest_now" \
     --arg resolved_id "$resolved_id" \
@@ -364,6 +366,7 @@ print_status() {
           selection_mode: $selection_mode,
           configured_active_server_id: $configured_active_id,
           configured_selection_mode: $configured_selection_mode,
+          podkop_section_name: $podkop_section_name,
           live: {
             main_out_now: $main_out_now,
             urltest_now: $urltest_now,

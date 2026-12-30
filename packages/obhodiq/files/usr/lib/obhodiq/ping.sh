@@ -54,11 +54,12 @@ refresh_latency_cache() {
     [ "$changed" -eq 1 ] && cp "$target_file" "$LATENCY_FILE"
   }
 
+  podkop_section_name="$(get_podkop_section_name)"
   raw_output="$(
-    /usr/bin/podkop clash_api get_group_latency main-urltest-out 10000 2>/dev/null \
-      || podkop clash_api get_group_latency main-urltest-out 10000 2>/dev/null \
-      || /usr/bin/podkop clash_api get_group_latency main-out 10000 2>/dev/null \
-      || podkop clash_api get_group_latency main-out 10000 2>/dev/null \
+    /usr/bin/podkop clash_api get_group_latency "${podkop_section_name}-urltest-out" 10000 2>/dev/null \
+      || podkop clash_api get_group_latency "${podkop_section_name}-urltest-out" 10000 2>/dev/null \
+      || /usr/bin/podkop clash_api get_group_latency "${podkop_section_name}-out" 10000 2>/dev/null \
+      || podkop clash_api get_group_latency "${podkop_section_name}-out" 10000 2>/dev/null \
       || true
   )"
 

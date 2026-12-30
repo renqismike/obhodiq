@@ -829,6 +829,7 @@ parse_subscription() {
   require_jq || return 1
   init_storage_files
   source_url="$(config_get main subscription_url '')"
+  podkop_section_name="$(get_podkop_section_name)"
   [ -f "$RAW_FILE" ] || {
     log_msg "raw subscription not found"
     set_subscription_error "Ошибка подписки: данные подписки не загружены"
@@ -946,7 +947,7 @@ parse_subscription() {
         [ "$unsupported_flag" = "true" ] && excluded_flag="true"
         jq -n \
           --arg id "srv-$count" \
-          --arg tag "main-$count-out" \
+          --arg tag "$podkop_section_name-$count-out" \
           --arg name "$name" \
           --arg scheme "$scheme" \
           --arg transport "$transport" \
@@ -1013,7 +1014,7 @@ parse_subscription() {
   fi
 
   tmp_dedup="$(mktemp)"
-  jq -s '
+  jq -s --arg section_name "$podkop_section_name" '
     def transport_rank:
       if .transport == "tcp" then 50
       elif .transport == "grpc" then 40
@@ -1045,7 +1046,7 @@ parse_subscription() {
     | map(
         .value + {
           id: ("srv-" + ((.key + 1) | tostring)),
-          tag: ("main-" + ((.key + 1) | tostring) + "-out")
+          tag: ($section_name + "-" + ((.key + 1) | tostring) + "-out")
         }
       )
     | map(del(.__index, .__score))
@@ -1122,8 +1123,9 @@ sync_podkop_export() {
   active_json="$(export_active_server)"
   [ -n "${active_json:-}" ] || return 1
 
+  podkop_section_name="$(get_podkop_section_name)"
   enabled_json="$(
-    jq -c '
+    jq -c --arg section_name "$podkop_section_name" '
       [
         .servers[]
         | select(.excluded != true and (.unsupported // false) != true and (.transport // "") != "xhttp")
@@ -1139,8 +1141,8 @@ sync_podkop_export() {
       | to_entries
       | map(
           .value + {
-            tag: ("main-" + ((.key + 1) | tostring) + "-out"),
-            runtime_tag: ("main-" + ((.key + 1) | tostring) + "-out")
+            tag: ($section_name + "-" + ((.key + 1) | tostring) + "-out"),
+            runtime_tag: ($section_name + "-" + ((.key + 1) | tostring) + "-out")
           }
         )
     ' "$PARSED_FILE"
@@ -1166,7 +1168,7 @@ sync_podkop_export() {
   selection_mode="$(config_get main selection_mode 'auto')"
   podkop_node=""
   if [ "${enabled_count:-0}" -gt 0 ] 2>/dev/null; then
-    podkop_node="main-urltest-out"
+    podkop_node="${podkop_section_name}-urltest-out"
     [ "$selection_mode" = "manual" ] && podkop_node="$active_tag"
   fi
 
@@ -1198,7 +1200,7 @@ write_podkop_apply_script() {
   podkop_json="$(sync_podkop_export)"
   [ -n "${podkop_json:-}" ] || return 1
 
-  section_name="$(config_get main podkop_section_name 'main')"
+  section_name="$(get_podkop_section_name)"
   active_tag="$(printf '%s' "$podkop_json" | jq -r '.active_tag // empty')"
   podkop_node="$(printf '%s' "$podkop_json" | jq -r '.podkop_node // empty')"
   enabled_links="$(
@@ -1282,7 +1284,7 @@ apply_podkop_config() {
   selection_mode="$(config_get main selection_mode 'auto')"
   desired_proxy=""
   if [ "${enabled_count:-0}" -gt 0 ] 2>/dev/null; then
-    desired_proxy="main-urltest-out"
+    desired_proxy="${section_name}-urltest-out"
     [ "$selection_mode" = "manual" ] && [ -n "${active_tag:-}" ] && desired_proxy="$active_tag"
   fi
   enabled_links="$(
@@ -1318,7 +1320,7 @@ apply_podkop_config() {
       if [ -n "${desired_proxy:-}" ]; then
         apply_try=0
         while [ "$apply_try" -lt 8 ]; do
-          live_apply="$(podkop_exec clash_api set_group_proxy main-out "$desired_proxy" 2>/dev/null || printf '{}')"
+          live_apply="$(podkop_exec clash_api set_group_proxy "${section_name}-out" "$desired_proxy" 2>/dev/null || printf '{}')"
           if printf '%s' "$live_apply" | jq -e '.success == true' >/dev/null 2>&1; then
             break
           fi

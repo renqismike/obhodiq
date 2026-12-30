@@ -103,6 +103,10 @@ var I18N = {
     save_url: 'Save URL',
     refresh_sub_btn: 'Refresh subscription',
     auto_update_sub: 'Subscription auto-update',
+    podkop_section_name: 'Podkop section name',
+    save_podkop_section: 'Save section',
+    invalid_podkop_section: 'Use only Latin letters, digits, _ and -.',
+    saved: 'Saved',
     save: 'Save'
   },
   ru: {
@@ -205,6 +209,10 @@ var I18N = {
     save_url: 'Сохранить ссылку',
     refresh_sub_btn: 'Обновить подписку',
     auto_update_sub: 'Автообновление подписки',
+    podkop_section_name: 'Имя секции Podkop',
+    save_podkop_section: 'Сохранить секцию',
+    invalid_podkop_section: 'Допустимы только латинские буквы, цифры, _ и -.',
+    saved: 'Сохранено',
     save: 'Сохранить'
   }
 };
@@ -543,6 +551,8 @@ return view.extend({
     var refreshSubButton;
     var refreshPingButton;
     var saveScheduleButton;
+    var savePodkopSectionButton;
+    var podkopSectionInput;
     var toggleEnabledButton;
     var scheduleCaption;
     var primaryHeader;
@@ -610,6 +620,11 @@ return view.extend({
       el('option', { value: '12h' }, [t('every_12h')]),
       el('option', { value: '24h' }, [t('every_24h')])
     ]);
+    podkopSectionInput = el('input', {
+      type: 'text',
+      placeholder: t('podkop_section_name'),
+      style: 'flex:1 1 240px;min-width:180px;height:42px;padding:0 12px;border-radius:12px;border:1px solid #334056;background:#111722;color:#eef4ff;'
+    });
     var subscriptionMeta = el('div', {
       style: 'display:grid;gap:8px;margin-bottom:18px;min-height:0;align-content:start;'
     });
@@ -845,7 +860,11 @@ return view.extend({
 
     function updateStaticTexts() {
       subUrlInput.placeholder = t('sub_placeholder');
+      if (podkopSectionInput) {
+        podkopSectionInput.placeholder = t('podkop_section_name');
+      }
       relabelButton(saveUrlButton, t('save_url'));
+      relabelButton(savePodkopSectionButton, t('save_podkop_section'));
       relabelButton(refreshSubButton, t('refresh_sub_btn'));
       relabelButton(saveScheduleButton, t('save'));
       if (scheduleCaption) {
@@ -1039,7 +1058,7 @@ return view.extend({
       if (!liveServer) {
         return '-';
       }
-      return (state.data && state.data.live && state.data.live.main_out_now === 'main-urltest-out')
+      return (state.data && state.data.live && state.data.selection_mode === 'auto' && state.data.live.main_out_now === ((state.data.podkop_section_name || 'main') + '-urltest-out'))
         ? t('auto_current', { name: liveServer.name })
         : liveServer.name;
     }
@@ -1095,6 +1114,9 @@ return view.extend({
         scheduleSelect.appendChild(el('option', { value: value }, [scheduleLabel(value)]));
       });
       scheduleSelect.value = data.update_schedule || state.updateSchedule || 'never';
+      if (podkopSectionInput && !podkopSectionInput.matches(':focus')) {
+        podkopSectionInput.value = data.podkop_section_name || 'main';
+      }
       subscriptionMeta.innerHTML = '';
       subscriptionMeta.appendChild(el('div', {
         style: 'display:flex;flex-direction:column;align-items:flex-start;gap:8px;margin-bottom:2px;'
@@ -1689,7 +1711,7 @@ return view.extend({
       if (mode === 'auto') {
         return data &&
           data.selection_mode === 'auto' &&
-          live.main_out_now === 'main-urltest-out' &&
+          live.main_out_now === ((data.podkop_section_name || 'main') + '-urltest-out') &&
           !!live.urltest_now;
       }
 
@@ -1853,6 +1875,29 @@ return view.extend({
         .finally(function () {
           state.statusSuspend = false;
           setButtonBusy(refreshSubButton, false);
+        });
+    }
+
+    function savePodkopSection() {
+      var sectionName = (podkopSectionInput.value || '').trim();
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(sectionName)) {
+        setInfo(t('invalid_podkop_section'), true);
+        return Promise.resolve();
+      }
+      setButtonBusy(savePodkopSectionButton, true, t('saving'));
+      return requestCommand('set-podkop-section-name', { podkop_section_name: sectionName })
+        .then(function () {
+          if (state.data) {
+            state.data.podkop_section_name = sectionName;
+          }
+          setInfo(t('saved'), false);
+          return refresh();
+        })
+        .catch(function (e) {
+          setInfo(t('error') + String(e), true);
+        })
+        .finally(function () {
+          setButtonBusy(savePodkopSectionButton, false);
         });
     }
 
@@ -2042,6 +2087,10 @@ return view.extend({
       ]),
       subscriptionMeta,
       subUrlInput,
+      el('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px;' }, [
+        podkopSectionInput,
+        (savePodkopSectionButton = buildButton(t('save_podkop_section'), savePodkopSection))
+      ]),
       el('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px;' }, [
         (saveUrlButton = buildButton(t('save_url'), saveUrl, true)),
         (refreshSubButton = buildButton(t('refresh_sub_btn'), refreshSubscription)),
