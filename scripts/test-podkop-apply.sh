@@ -526,7 +526,7 @@ echo "OK truncated download and retry"
 mkdir /tmp/fault
 cat >/tmp/fault/jq <<'EOF'
 #!/bin/ash
-if [ "$1" = -n ] && [ "${4:-}" = srv-2 ]; then exit 5; fi
+if [ "$1" = -n ] && [ "${6:-}" = name ] && [ "${7:-}" = delta ]; then exit 5; fi
 exec /usr/bin/jq "$@"
 EOF
 chmod +x /tmp/fault/jq

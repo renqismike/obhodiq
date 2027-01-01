@@ -110,8 +110,13 @@ config_set() {
   has_uci || return 0
 
   escaped_value="$(printf '%s' "$value" | sed "s/'/'\\\\''/g")"
+  if [ -n "${apply_uci_timeout:-}" ]; then
+    set -- timeout -k 1 "$apply_uci_timeout" "$UCI_BIN"
+  else
+    set -- "$UCI_BIN"
+  fi
   printf "set %s.%s.%s='%s'\ncommit %s\n" \
-    "$CONFIG_NAME" "$section" "$option" "$escaped_value" "$CONFIG_NAME" | "$UCI_BIN" -q batch
+    "$CONFIG_NAME" "$section" "$option" "$escaped_value" "$CONFIG_NAME" | "$@" -q batch
 }
 
 require_jq() {

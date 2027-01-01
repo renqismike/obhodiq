@@ -116,7 +116,7 @@ is_helper_subscription_entry() {
   url="$1"
   name="$2"
   scheme="${url%%://*}"
-  lowered_name="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+  lowered_name="$(printf '%s' "$name" | tr 'A-Z' 'a-z')"
 
   case "$scheme" in
     happ)
@@ -230,9 +230,7 @@ extract_links_from_json_config() {
   json_file="$1"
   tmp_items="$(mktemp)"
   field_sep="$(printf '\037')"
-  jq -c '
-    def root_items:
-      if type == "array" then .[] else . end;
+  jq -r '
     def supported_outbound:
       (
         .protocol == "vless"
@@ -255,7 +253,10 @@ extract_links_from_json_config() {
         or ($tag == "block-http")
         or ($tag == "api"));
 
-    root_items
+    (if type == "array" then . else [.] end)
+    | to_entries[]
+    | .key as $profile
+    | .value
     | select((.remarks // "") != "")
     | . as $cfg
     | .outbounds[]?
@@ -268,12 +269,13 @@ extract_links_from_json_config() {
         settings,
         streamSettings
       }
+    | "\($profile) \(@json)"
   ' "$json_file" > "$tmp_items" 2>/dev/null || {
     rm -f "$tmp_items"
     return 1
   }
 
-  while IFS= read -r item || [ -n "${item:-}" ]; do
+  while IFS=" " read -r profile item; do
     [ -n "${item:-}" ] || continue
     protocol="$(printf '%s' "$item" | jq -r '.protocol // empty' 2>/dev/null)" || return 1
 
@@ -320,7 +322,7 @@ EOF
         [ -n "${path:-}" ] && link="${link}&path=${path}"
         [ -n "${host:-}" ] && link="${link}&host=${host}"
         [ -n "${service_name:-}" ] && link="${link}&serviceName=${service_name}"
-        printf '%s#%s\n' "$link" "$name"
+        printf '%s %s#%s\n' "$profile" "$link" "$name"
         ;;
       vmess)
         fields="$(
@@ -374,7 +376,7 @@ EOF
           }')" || return 1
         vmess_b64="$(printf '%s' "$vmess_json" | base64 | tr -d '\r\n')"
         [ -n "${vmess_b64:-}" ] || continue
-        printf 'vmess://%s#%s\n' "$vmess_b64" "$name"
+        printf '%s vmess://%s#%s\n' "$profile" "$vmess_b64" "$name"
         ;;
       trojan)
         fields="$(
@@ -407,7 +409,7 @@ EOF
         [ -n "${host:-}" ] && link="${link}&host=${host}"
         [ -n "${path:-}" ] && link="${link}&path=${path}"
         [ -n "${service_name:-}" ] && link="${link}&serviceName=${service_name}"
-        printf '%s#%s\n' "$link" "$name"
+        printf '%s %s#%s\n' "$profile" "$link" "$name"
         ;;
       shadowsocks)
         fields="$(
@@ -438,7 +440,7 @@ EOF
           link="${link}?plugin=${plugin}"
           [ -n "${plugin_opts:-}" ] && link="${link};${plugin_opts}"
         fi
-        printf '%s#%s\n' "$link" "$name"
+        printf '%s %s#%s\n' "$profile" "$link" "$name"
         ;;
       socks)
         fields="$(
@@ -468,7 +470,7 @@ EOF
         else
           link="${scheme_name}://${address}:${port}"
         fi
-        printf '%s#%s\n' "$link" "$name"
+        printf '%s %s#%s\n' "$profile" "$link" "$name"
         ;;
       hysteria|hysteria2)
         fields="$(
@@ -495,7 +497,7 @@ EOF
         link="hy2://${auth}@${address}:${port}?sni=${sni}&insecure=0"
         [ -n "${obfs:-}" ] && link="${link}&obfs=${obfs}"
         [ -n "${obfs_password:-}" ] && link="${link}&obfs-password=${obfs_password}"
-        printf '%s#%s\n' "$link" "$name"
+        printf '%s %s#%s\n' "$profile" "$link" "$name"
         ;;
     esac
   done < "$tmp_items"
@@ -827,9 +829,54 @@ is_supported_proxy_scheme() {
   esac
 }
 
+# Пока меняются позиционные id и настройки, экспорт не должен видеть смешанное состояние.
+publish_subscription() (
+  local active_id new_id mode staged
+  active_id="$(config_get main active_server_id '')" || exit 1
+  staged="$(mktemp -d "$DATA_DIR/.import.XXXXXX")" || exit 1
+  trap 'rm -rf "$staged"' EXIT
+  if [ -n "$active_id" ]; then
+    new_id="$(jq -r --arg id "$active_id" '.servers[] | select(.previous_id == $id) | .id' "$tmp_dedup")" || exit 1
+    [ "$source_url_changed" = 0 ] || new_id=''
+    mode="$(config_get main selection_mode auto)" || exit 1
+    jq -ce --arg id "$new_id" 'first(.servers[] | select(.id == $id)) // {}' "$parsed_tmp" > "$staged/state" || exit 1
+    cp "$STATE_FILE" "$staged/old-state" || exit 1
+  fi
+  if [ -n "$excluded_tmp" ]; then
+    cp "$EXCLUDED_FILE" "$staged/old-excluded" || exit 1
+  fi
+  cp "$PARSED_FILE" "$staged/old-servers" || exit 1
+
+  # При ошибке записи нельзя оставлять старый id для уже перенумерованного списка.
+  publish_files() {
+    mv "$parsed_tmp" "$PARSED_FILE" || return 1
+    if [ -n "$excluded_tmp" ]; then
+      mv "$excluded_tmp" "$EXCLUDED_FILE" || return 1
+    fi
+    [ -n "$active_id" ] || return 0
+    mv "$staged/state" "$STATE_FILE" || return 1
+    [ "$active_id" != "$new_id" ] || return 0
+    if [ -z "$new_id" ] && [ "$mode" != auto ]; then
+      config_set main selection_mode auto || return 1
+    fi
+    if ! config_set main active_server_id "$new_id"; then
+      if [ -z "$new_id" ] && [ "$mode" != auto ]; then
+        config_set main selection_mode "$mode" || return 1
+      fi
+      return 1
+    fi
+  }
+  if ! publish_files; then
+    mv "$staged/old-servers" "$PARSED_FILE"
+    [ -z "$excluded_tmp" ] || mv "$staged/old-excluded" "$EXCLUDED_FILE"
+    [ -z "$active_id" ] || mv "$staged/old-state" "$STATE_FILE"
+    exit 1
+  fi
+)
+
 parse_subscription() (
-  local tmp_list="" tmp_dedup="" parsed_tmp="" tmp_items="" prev_file="" decoded_file="" json_file="" json_links_file=""
-  trap 'rm -f "$tmp_list" "$tmp_dedup" "$parsed_tmp" "$tmp_items" "$prev_file" "$decoded_file" "$json_file" "$json_links_file"' EXIT
+  local excluded_tmp="" tmp_list="" tmp_dedup="" parsed_tmp="" tmp_items="" prev_file="" decoded_file="" json_file="" json_links_file=""
+  trap 'rm -f "$excluded_tmp" "$tmp_list" "$tmp_dedup" "$parsed_tmp" "$tmp_items" "$prev_file" "$decoded_file" "$json_file" "$json_links_file"' EXIT
   # refresh-apply вызывает парсер в цепочке &&, поэтому set -e не останавливает его при сбое.
   parse_failed() {
     set_subscription_error "Ошибка подписки: не удалось разобрать список серверов"
@@ -873,17 +920,24 @@ parse_subscription() (
   cp "$parse_input_file" "$json_file" || parse_failed
   if jq -e 'type == "array" or type == "object"' "$json_file" >/dev/null 2>&1; then
     json_links_file="$(mktemp)" || parse_failed
-    extract_links_from_json_config "$json_file" > "$json_links_file" || parse_failed
-    if [ -s "$json_links_file" ]; then
-      parse_input_file="$json_links_file"
+    if jq -e 'type == "object" and (.links | type == "array")' "$json_file" >/dev/null; then
+      jq -r '.links[] | strings | select(contains("\n") | not)' "$json_file" > "$json_links_file" || parse_failed
+    else
+      extract_links_from_json_config "$json_file" > "$json_links_file" || parse_failed
       source_links_from_json='true'
     fi
+    parse_input_file="$json_links_file"
   fi
 
   tmp_list="$(mktemp)" || parse_failed
   while IFS= read -r line || [ -n "${line:-}" ]; do
     line="$(printf '%s' "$line" | sed 's/\r$//;s/^[[:space:]]*//;s/[[:space:]]*$//')"
     [ -n "$line" ] || continue
+    profile=null
+    if [ "$source_links_from_json" = true ]; then
+      profile="${line%% *}"
+      line="${line#* }"
+    fi
     case "$line" in
       \#*|//* ) continue ;;
     esac
@@ -927,35 +981,8 @@ parse_subscription() (
         [ -n "$name" ] || name="${scheme}"
         count=$((count + 1))
         [ -n "$name" ] || name="${scheme}-${count}"
-        group_name="$(jq -r --arg url "$url" '
-          first(.servers[]? | select(.url == $url) | .group) // "default"
-        ' "$prev_file" 2>/dev/null || printf 'default')"
-        had_prev_server="$(jq -r --arg url "$url" '
-          if any(.servers[]?; .url == $url) then "true" else "false" end
-        ' "$prev_file" 2>/dev/null || printf 'false')"
-        excluded_flag="$(jq -r --arg url "$url" '
-          first(.servers[]? | select(.url == $url) | .excluded) // false
-        ' "$prev_file" 2>/dev/null || printf 'false')"
-        if [ "$excluded_flag" != "true" ] && [ "$had_prev_server" != "true" ]; then
-          excluded_flag="$(jq -r --arg url "$url" '
-            if type == "array" then
-              any(.[]?; . == $url)
-            else
-              false
-            end
-          ' "$EXCLUDED_FILE" 2>/dev/null || printf 'false')"
-        fi
-        case "$excluded_flag" in
-          true|false) ;;
-          *) excluded_flag="false" ;;
-        esac
-        if [ "$maybe_unsupported_flag" = "true" ] && [ "$had_prev_server" != "true" ] && [ "$excluded_flag" != "true" ]; then
-          excluded_flag="true"
-        fi
-        [ "$unsupported_flag" = "true" ] && excluded_flag="true"
         jq -n \
-          --arg id "srv-$count" \
-          --arg tag "main-$count-out" \
+          --argjson profile "$profile" \
           --arg name "$name" \
           --arg scheme "$scheme" \
           --arg transport "$transport" \
@@ -963,15 +990,12 @@ parse_subscription() (
           --arg type_label "$type_label" \
           --arg link "$proxy_link" \
           --arg url "$url" \
-          --arg group "$group_name" \
           --arg maybe_unsupported_reason "$maybe_unsupported_reason" \
           --arg unsupported_reason "$unsupported_reason" \
           --argjson maybe_unsupported "$maybe_unsupported_flag" \
           --argjson unsupported "$unsupported_flag" \
-          --argjson excluded "$excluded_flag" \
           '{
-            id:$id,
-            tag:$tag,
+            profile:$profile,
             name:$name,
             scheme:$scheme,
             transport:$transport,
@@ -979,13 +1003,11 @@ parse_subscription() (
             type_label:$type_label,
             link:$link,
             url:$url,
-            group:$group,
             helper:false,
             maybe_unsupported:$maybe_unsupported,
             maybe_unsupported_reason:$maybe_unsupported_reason,
             unsupported:$unsupported,
-            unsupported_reason:$unsupported_reason,
-            excluded:$excluded
+            unsupported_reason:$unsupported_reason
           }' >> "$tmp_list" || parse_failed
         ;;
     esac
@@ -1019,7 +1041,7 @@ parse_subscription() (
   fi
 
   tmp_dedup="$(mktemp)" || parse_failed
-  jq -es --argjson count "$count" '
+  jq -es --argjson count "$count" --rawfile previous "$prev_file" --rawfile excluded "$EXCLUDED_FILE" '
     if length != $count then error("Неполный список серверов") else . end |
     def transport_rank:
       if .transport == "tcp" then 50
@@ -1039,15 +1061,52 @@ parse_subscription() (
     def server_score:
       unsupported_rank + transport_rank + security_rank;
 
-    unique_by(.url)
-    | to_entries
-    | map(.value + {
-        __index: .key,
-        __score: (.value | server_score)
-      })
-    | group_by(.name)
-    | map(sort_by([.__score, -.__index]) | last)
-    | sort_by(.__index)
+    def read_array:
+      if type == "array" then . else [] end;
+
+    # У старых исключений есть только URL. Имя можно восстановить до замены servers.json.
+    def migrate_exclusion($old; $current):
+      (if type == "string" then . else .url? end) as $url
+      | ($old | map(select(.url == $url))) as $known
+      | ($current | map(select(.url == $url))) as $matches
+      | if type == "string" then
+          if ($known | length) > 0 then
+            $known[] | select(.excluded == true) | {url,name}
+          elif ($matches | length) == 1 then $matches[0] | {url,name}
+          elif $matches == [] then $url
+          else empty end
+        else . end
+      | if ($known | length) == 1 and ($matches | length) == 1 and .name == $known[0].name
+        then .name = $matches[0].name
+        else . end;
+
+    # Повреждение одного файла не должно мешать восстановлению из другого.
+    (try ($previous | fromjson | .servers | read_array | map(objects)) catch []) as $servers
+    | (try ($excluded | fromjson | read_array) catch []) as $stored
+    # Только outbounds одного JSON-профиля конкурируют по рейтингу.
+    | group_by(.profile // [.url, .name])
+    | map(min_by([-(server_score), .url]))
+    | unique_by([.url, .name])
+    | . as $current
+    | ($stored | map(migrate_exclusion($servers; $current))) as $saved
+    | group_by(.url)
+    | map(
+        .[0].url as $url
+        | ($servers | map(select(.url == $url))) as $old
+        | (length == 1) as $single
+        | .[]
+        | .name as $name
+        | (if $single and ($old | length) == 1 then $old[0]
+           else first($old[] | select(.name == $name)) // null end) as $prev
+        | del(.profile)
+        | .previous_id = $prev.id
+        | .group = ($prev.group // "default")
+        | .excluded = (.unsupported or
+            (if $prev then $prev.excluded == true
+             else .maybe_unsupported or
+               any($saved[]; . == {url:$url,name:$name})
+             end))
+      )
     | to_entries
     | map(
         .value + {
@@ -1055,18 +1114,18 @@ parse_subscription() (
           tag: ("main-" + ((.key + 1) | tostring) + "-out")
         }
       )
-    | map(del(.__index, .__score))
-    | .[]
+    | {servers:., migrated:(if $saved != $stored then $saved else null end)}
   ' "$tmp_list" > "$tmp_dedup" || parse_failed
-
   parsed_tmp="$(mktemp "$PARSED_FILE.XXXXXX")" || parse_failed
+  if jq -e '.migrated != null' "$tmp_dedup" >/dev/null; then
+    excluded_tmp="$(mktemp "$EXCLUDED_FILE.XXXXXX")" || parse_failed
+    jq -e '.migrated' "$tmp_dedup" > "$excluded_tmp" || parse_failed
+  fi
   updated_at="$(date +%s 2>/dev/null || printf '0')"
-  jq -es \
-    --argjson updated_at "$updated_at" \
-    --arg source_url "$source_url" \
-    'select(length > 0) | {updated_at:$updated_at,source_url:$source_url,count:length,servers:.}' \
-    "$tmp_dedup" > "$parsed_tmp" || parse_failed
-  mv "$parsed_tmp" "$PARSED_FILE" || parse_failed
+  jq -e --argjson updated_at "$updated_at" --arg source_url "$source_url" '
+    .servers | select(length > 0) | {updated_at:$updated_at,source_url:$source_url,count:length,servers:map(del(.previous_id))}
+  ' "$tmp_dedup" > "$parsed_tmp" || parse_failed
+  with_podkop_apply_lock publish_subscription || parse_failed
   parse_subscription_meta
   clear_subscription_error
   log_msg "subscription parsed"
