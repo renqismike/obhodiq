@@ -80,7 +80,16 @@ config_get() {
   option="$2"
   default_value="${3:-}"
 
-  if has_uci; then
+  if has_uci && [ -n "${apply_uci_timeout:-}" ]; then
+    local status current key="$CONFIG_NAME.$section.$option"
+    value="$(timeout -k 1 "$apply_uci_timeout" "$UCI_BIN" -q get "$key")" || {
+      status=$?
+      [ "$status" = 1 ] || return "$status"
+      current="$(timeout -k 1 "$apply_uci_timeout" "$UCI_BIN" -q show "$CONFIG_NAME.$section")" || return "$?"
+      if printf '%s\n' "$current" | grep -Fq "$key="; then return 1; fi
+      value=""
+    }
+  elif has_uci; then
     value="$("$UCI_BIN" -q get "$CONFIG_NAME.$section.$option" 2>/dev/null || true)"
   else
     value=""
@@ -101,8 +110,13 @@ config_set() {
   has_uci || return 0
 
   escaped_value="$(printf '%s' "$value" | sed "s/'/'\\\\''/g")"
+  if [ -n "${apply_uci_timeout:-}" ]; then
+    set -- timeout -k 1 "$apply_uci_timeout" "$UCI_BIN"
+  else
+    set -- "$UCI_BIN"
+  fi
   printf "set %s.%s.%s='%s'\ncommit %s\n" \
-    "$CONFIG_NAME" "$section" "$option" "$escaped_value" "$CONFIG_NAME" | "$UCI_BIN" -q batch
+    "$CONFIG_NAME" "$section" "$option" "$escaped_value" "$CONFIG_NAME" | "$@" -q batch
 }
 
 require_jq() {

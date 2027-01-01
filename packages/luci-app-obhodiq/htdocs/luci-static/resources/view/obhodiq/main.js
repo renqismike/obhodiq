@@ -90,6 +90,7 @@ var I18N = {
     status_done_title: 'Completed',
     status_done_text: '',
     status_error_title: 'Error',
+    no_enabled_servers: 'No servers are enabled. Podkop settings were left unchanged. Previous connections may still use the old TLS settings.',
     status_error_text: 'The last action ended with an error.',
     status_disabled_title: 'Manager disabled',
     status_disabled_text: 'Obhodiq does not interfere with Podkop.',
@@ -192,6 +193,7 @@ var I18N = {
     status_done_title: 'Готово',
     status_done_text: '',
     status_error_title: 'Ошибка',
+    no_enabled_servers: 'Нет включённых серверов. Конфигурация Podkop не изменена. Соединения могут продолжать работать с прежними настройками TLS.',
     status_error_text: 'Последнее действие завершилось с ошибкой.',
     status_disabled_title: 'Менеджер выключен',
     status_disabled_text: 'Obhodiq не вмешивается в работу Podkop.',
@@ -745,6 +747,18 @@ return view.extend({
         };
       }
 
+      if (data && data.enabled && data.count > 0 && data.enabled_count === 0 &&
+          data.podkop_apply && data.podkop_apply.reason === 'no_enabled_servers' &&
+          !state.subscriptionRefreshLoading && !runtime.busy) {
+        return {
+          tone: 'error',
+          badge: t('status_badge_error'),
+          title: t('status_error_title'),
+          text: t('no_enabled_servers'),
+          meta: ''
+        };
+      }
+
       if (state.infoIsError && state.infoMessage) {
         return {
           tone: 'error',
@@ -1253,6 +1267,10 @@ return view.extend({
       }, [liveServer ? formatPing(liveServer.latency) : t('none')]));
       tableBody.appendChild(autoRow);
 
+      var nameCounts = Object.create(null);
+      (data.servers || []).forEach(function (srv) {
+        nameCounts[srv.name] = (nameCounts[srv.name] || 0) + 1;
+      });
       (data.servers || []).forEach(function (srv) {
         var enabled = state.pendingEnabled[srv.id] !== false;
         var isUnsupported = !!srv.unsupported;
@@ -1261,6 +1279,9 @@ return view.extend({
         var isMaybeUnsupported = !!srv.maybe_unsupported;
         var subtitle = [];
 
+        if (nameCounts[srv.name] > 1) {
+          subtitle.push(srv.id);
+        }
         if (isManualSelected) {
           subtitle.push(t('manual_selected'));
         }

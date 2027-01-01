@@ -115,6 +115,7 @@ chmod 0755 "$BACKEND_SCRIPTS/post-install" "$BACKEND_SCRIPTS/pre-deinstall" "$BA
   --info "depends:curl" \
   --info "depends:jq" \
   --info "depends:coreutils-base64" \
+  --info "depends:coreutils-timeout" \
   --script "post-install:$BACKEND_SCRIPTS/post-install" \
   --script "pre-deinstall:$BACKEND_SCRIPTS/pre-deinstall" \
   --script "post-deinstall:$BACKEND_SCRIPTS/post-deinstall" \
