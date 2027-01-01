@@ -116,7 +116,7 @@ is_helper_subscription_entry() {
   url="$1"
   name="$2"
   scheme="${url%%://*}"
-  lowered_name="$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')"
+  lowered_name="$(printf '%s' "$name" | tr 'A-Z' 'a-z')"
 
   case "$scheme" in
     happ)
@@ -230,9 +230,7 @@ extract_links_from_json_config() {
   json_file="$1"
   tmp_items="$(mktemp)"
   field_sep="$(printf '\037')"
-  jq -c '
-    def root_items:
-      if type == "array" then .[] else . end;
+  jq -r '
     def supported_outbound:
       (
         .protocol == "vless"
@@ -255,7 +253,10 @@ extract_links_from_json_config() {
         or ($tag == "block-http")
         or ($tag == "api"));
 
-    root_items
+    (if type == "array" then . else [.] end)
+    | to_entries[]
+    | .key as $profile
+    | .value
     | select((.remarks // "") != "")
     | . as $cfg
     | .outbounds[]?
@@ -268,14 +269,15 @@ extract_links_from_json_config() {
         settings,
         streamSettings
       }
+    | "\($profile) \(@json)"
   ' "$json_file" > "$tmp_items" 2>/dev/null || {
     rm -f "$tmp_items"
-    return 0
+    return 1
   }
 
-  while IFS= read -r item || [ -n "${item:-}" ]; do
+  while IFS=" " read -r profile item; do
     [ -n "${item:-}" ] || continue
-    protocol="$(printf '%s' "$item" | jq -r '.protocol // empty' 2>/dev/null)"
+    protocol="$(printf '%s' "$item" | jq -r '.protocol // empty' 2>/dev/null)" || return 1
 
     case "$protocol" in
       vless)
@@ -298,7 +300,7 @@ extract_links_from_json_config() {
             (.streamSettings.wsSettings.headers.Host // .streamSettings.httpupgradeSettings.host // ""),
             .streamSettings.grpcSettings.serviceName // ""
           ] | map(tostring) | join("\u001f")' 2>/dev/null
-        )"
+        )" || return 1
         [ -n "${fields:-}" ] || continue
         IFS="$field_sep" read -r name address port user_id encryption flow security network sni fp pbk sid header_type path host service_name <<EOF
 $fields
@@ -320,7 +322,7 @@ EOF
         [ -n "${path:-}" ] && link="${link}&path=${path}"
         [ -n "${host:-}" ] && link="${link}&host=${host}"
         [ -n "${service_name:-}" ] && link="${link}&serviceName=${service_name}"
-        printf '%s#%s\n' "$link" "$name"
+        printf '%s %s#%s\n' "$profile" "$link" "$name"
         ;;
       vmess)
         fields="$(
@@ -338,7 +340,7 @@ EOF
             .streamSettings.grpcSettings.serviceName // "",
             .streamSettings.tlsSettings.serverName // ""
           ] | map(tostring) | join("\u001f")' 2>/dev/null
-        )"
+        )" || return 1
         [ -n "${fields:-}" ] || continue
         IFS="$field_sep" read -r name address port user_id alter_id security network tls host path service_name sni <<EOF
 $fields
@@ -371,10 +373,10 @@ EOF
             v:$v, ps:$ps, add:$add, port:$port, id:$id, aid:$aid, scy:$scy,
             net:$net, type:$type, host:$host, path:$path, tls:$tls, sni:$sni,
             alpn:$alpn, fp:$fp, serviceName:$serviceName
-          }')"
+          }')" || return 1
         vmess_b64="$(printf '%s' "$vmess_json" | base64 | tr -d '\r\n')"
         [ -n "${vmess_b64:-}" ] || continue
-        printf 'vmess://%s#%s\n' "$vmess_b64" "$name"
+        printf '%s vmess://%s#%s\n' "$profile" "$vmess_b64" "$name"
         ;;
       trojan)
         fields="$(
@@ -390,7 +392,7 @@ EOF
             (.streamSettings.wsSettings.path // .streamSettings.httpupgradeSettings.path // ""),
             .streamSettings.grpcSettings.serviceName // ""
           ] | map(tostring) | join("\u001f")' 2>/dev/null
-        )"
+        )" || return 1
         [ -n "${fields:-}" ] || continue
         IFS="$field_sep" read -r name address port password network security sni host path service_name <<EOF
 $fields
@@ -407,7 +409,7 @@ EOF
         [ -n "${host:-}" ] && link="${link}&host=${host}"
         [ -n "${path:-}" ] && link="${link}&path=${path}"
         [ -n "${service_name:-}" ] && link="${link}&serviceName=${service_name}"
-        printf '%s#%s\n' "$link" "$name"
+        printf '%s %s#%s\n' "$profile" "$link" "$name"
         ;;
       shadowsocks)
         fields="$(
@@ -420,7 +422,7 @@ EOF
             .settings.servers[0].plugin // "",
             .settings.servers[0].pluginOpts // ""
           ] | map(tostring) | join("\u001f")' 2>/dev/null
-        )"
+        )" || return 1
         [ -n "${fields:-}" ] || continue
         IFS="$field_sep" read -r name address port method password plugin plugin_opts <<EOF
 $fields
@@ -438,7 +440,7 @@ EOF
           link="${link}?plugin=${plugin}"
           [ -n "${plugin_opts:-}" ] && link="${link};${plugin_opts}"
         fi
-        printf '%s#%s\n' "$link" "$name"
+        printf '%s %s#%s\n' "$profile" "$link" "$name"
         ;;
       socks)
         fields="$(
@@ -450,7 +452,7 @@ EOF
             .settings.servers[0].users[0].user // "",
             .settings.servers[0].users[0].pass // ""
           ] | map(tostring) | join("\u001f")' 2>/dev/null
-        )"
+        )" || return 1
         [ -n "${fields:-}" ] || continue
         IFS="$field_sep" read -r name address port version username password <<EOF
 $fields
@@ -468,7 +470,7 @@ EOF
         else
           link="${scheme_name}://${address}:${port}"
         fi
-        printf '%s#%s\n' "$link" "$name"
+        printf '%s %s#%s\n' "$profile" "$link" "$name"
         ;;
       hysteria|hysteria2)
         fields="$(
@@ -481,7 +483,7 @@ EOF
             .streamSettings.finalmask.udp[0].type // "",
             .streamSettings.finalmask.udp[0].settings.password // ""
           ] | map(tostring) | join("\u001f")' 2>/dev/null
-        )"
+        )" || return 1
         [ -n "${fields:-}" ] || continue
         IFS="$field_sep" read -r name address port auth sni obfs obfs_password <<EOF
 $fields
@@ -495,7 +497,7 @@ EOF
         link="hy2://${auth}@${address}:${port}?sni=${sni}&insecure=0"
         [ -n "${obfs:-}" ] && link="${link}&obfs=${obfs}"
         [ -n "${obfs_password:-}" ] && link="${link}&obfs-password=${obfs_password}"
-        printf '%s#%s\n' "$link" "$name"
+        printf '%s %s#%s\n' "$profile" "$link" "$name"
         ;;
     esac
   done < "$tmp_items"
@@ -688,8 +690,6 @@ fetch_subscription_with_profile() {
 fetch_subscription() {
   init_storage_files
   clear_subscription_error
-  : > "$RAW_FILE"
-  : > "$HEADER_FILE"
   url="$(config_get main subscription_url '')"
   [ -n "${url:-}" ] || {
     log_msg "subscription url is empty"
@@ -712,19 +712,16 @@ fetch_subscription() {
       curl_exit=0
       used_profile="$fetch_profile"
       break
+    else
+      curl_exit=$?
     fi
-    curl_exit="$?"
   done
 
   if [ "${curl_exit:-0}" -ne 0 ] 2>/dev/null; then
-    error_line="$(tr '\r\n' ' ' < "$tmp_error" | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//' | cut -c1-220)"
     rm -f "$tmp_body" "$tmp_headers" "$tmp_error"
-    log_msg "failed to fetch subscription: curl_exit=$curl_exit ${error_line:-unknown}"
-    if [ -n "${error_line:-}" ]; then
-      set_subscription_error "Ошибка подписки: не удалось загрузить ссылку (curl ${curl_exit}: ${error_line})"
-    else
-      set_subscription_error "Ошибка подписки: не удалось загрузить ссылку (curl ${curl_exit})"
-    fi
+    # stderr curl может содержать приватный URL подписки.
+    log_msg "failed to fetch subscription: curl_exit=$curl_exit"
+    set_subscription_error "Ошибка подписки: не удалось загрузить ссылку (curl ${curl_exit})"
     return 1
   fi
 
@@ -825,7 +822,66 @@ parse_subscription_meta() {
     }' > "$META_FILE"
 }
 
-parse_subscription() {
+is_supported_proxy_scheme() {
+  case "$1" in
+    vless|vmess|trojan|ss|hy2|hysteria|hysteria2|socks|socks4|socks5) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Пока меняются позиционные id и настройки, экспорт не должен видеть смешанное состояние.
+publish_subscription() (
+  local active_id new_id mode staged
+  active_id="$(config_get main active_server_id '')" || exit 1
+  staged="$(mktemp -d "$DATA_DIR/.import.XXXXXX")" || exit 1
+  trap 'rm -rf "$staged"' EXIT
+  if [ -n "$active_id" ]; then
+    new_id="$(jq -r --arg id "$active_id" '.servers[] | select(.previous_id == $id) | .id' "$tmp_dedup")" || exit 1
+    [ "$source_url_changed" = 0 ] || new_id=''
+    mode="$(config_get main selection_mode auto)" || exit 1
+    jq -ce --arg id "$new_id" 'first(.servers[] | select(.id == $id)) // {}' "$parsed_tmp" > "$staged/state" || exit 1
+    cp "$STATE_FILE" "$staged/old-state" || exit 1
+  fi
+  if [ -n "$excluded_tmp" ]; then
+    cp "$EXCLUDED_FILE" "$staged/old-excluded" || exit 1
+  fi
+  cp "$PARSED_FILE" "$staged/old-servers" || exit 1
+
+  # При ошибке записи нельзя оставлять старый id для уже перенумерованного списка.
+  publish_files() {
+    mv "$parsed_tmp" "$PARSED_FILE" || return 1
+    if [ -n "$excluded_tmp" ]; then
+      mv "$excluded_tmp" "$EXCLUDED_FILE" || return 1
+    fi
+    [ -n "$active_id" ] || return 0
+    mv "$staged/state" "$STATE_FILE" || return 1
+    [ "$active_id" != "$new_id" ] || return 0
+    if [ -z "$new_id" ] && [ "$mode" != auto ]; then
+      config_set main selection_mode auto || return 1
+    fi
+    if ! config_set main active_server_id "$new_id"; then
+      if [ -z "$new_id" ] && [ "$mode" != auto ]; then
+        config_set main selection_mode "$mode" || return 1
+      fi
+      return 1
+    fi
+  }
+  if ! publish_files; then
+    mv "$staged/old-servers" "$PARSED_FILE"
+    [ -z "$excluded_tmp" ] || mv "$staged/old-excluded" "$EXCLUDED_FILE"
+    [ -z "$active_id" ] || mv "$staged/old-state" "$STATE_FILE"
+    exit 1
+  fi
+)
+
+parse_subscription() (
+  local excluded_tmp="" tmp_list="" tmp_dedup="" parsed_tmp="" tmp_items="" prev_file="" decoded_file="" json_file="" json_links_file=""
+  trap 'rm -f "$excluded_tmp" "$tmp_list" "$tmp_dedup" "$parsed_tmp" "$tmp_items" "$prev_file" "$decoded_file" "$json_file" "$json_links_file"' EXIT
+  # refresh-apply вызывает парсер в цепочке &&, поэтому set -e не останавливает его при сбое.
+  parse_failed() {
+    set_subscription_error "Ошибка подписки: не удалось разобрать список серверов"
+    exit 1
+  }
   require_jq || return 1
   init_storage_files
   source_url="$(config_get main subscription_url '')"
@@ -835,8 +891,8 @@ parse_subscription() {
     return 1
   }
 
-  prev_file="$(mktemp)"
-  [ -f "$PARSED_FILE" ] && cp "$PARSED_FILE" "$prev_file"
+  prev_file="$(mktemp)" || parse_failed
+  cp "$PARSED_FILE" "$prev_file" || parse_failed
   previous_source_url="$(jq -r '.source_url // ""' "$prev_file" 2>/dev/null || printf '')"
   if [ "$previous_source_url" != "$source_url" ]; then
     source_url_changed="1"
@@ -854,27 +910,34 @@ parse_subscription() {
   if [ "${#compact}" -gt 32 ] && printf '%s' "$compact" | grep -Eq '^[A-Za-z0-9+/=]+$' && ! grep -q '://' "$RAW_FILE"; then
     decoded="$(printf '%s' "$compact" | base64 -d 2>/dev/null || true)"
     if [ -n "$decoded" ]; then
-      decoded_file="$(mktemp)"
+      decoded_file="$(mktemp)" || parse_failed
       printf '%s' "$decoded" > "$decoded_file"
       parse_input_file="$decoded_file"
     fi
   fi
 
-  json_file="$(mktemp)"
-  cp "$parse_input_file" "$json_file"
+  json_file="$(mktemp)" || parse_failed
+  cp "$parse_input_file" "$json_file" || parse_failed
   if jq -e 'type == "array" or type == "object"' "$json_file" >/dev/null 2>&1; then
-    json_links_file="$(mktemp)"
-    extract_links_from_json_config "$json_file" > "$json_links_file"
-    if [ -s "$json_links_file" ]; then
-      parse_input_file="$json_links_file"
+    json_links_file="$(mktemp)" || parse_failed
+    if jq -e 'type == "object" and (.links | type == "array")' "$json_file" >/dev/null; then
+      jq -r '.links[] | strings | select(contains("\n") | not)' "$json_file" > "$json_links_file" || parse_failed
+    else
+      extract_links_from_json_config "$json_file" > "$json_links_file" || parse_failed
       source_links_from_json='true'
     fi
+    parse_input_file="$json_links_file"
   fi
 
-  tmp_list="$(mktemp)"
+  tmp_list="$(mktemp)" || parse_failed
   while IFS= read -r line || [ -n "${line:-}" ]; do
     line="$(printf '%s' "$line" | sed 's/\r$//;s/^[[:space:]]*//;s/[[:space:]]*$//')"
     [ -n "$line" ] || continue
+    profile=null
+    if [ "$source_links_from_json" = true ]; then
+      profile="${line%% *}"
+      line="${line#* }"
+    fi
     case "$line" in
       \#*|//* ) continue ;;
     esac
@@ -911,42 +974,15 @@ parse_subscription() {
         elif [ "$scheme" = "happ" ]; then
           unsupported_flag="true"
           unsupported_reason="Podkop не поддерживает HAPP"
-        elif [ "$scheme" != "vless" ] && [ "$scheme" != "vmess" ] && [ "$scheme" != "trojan" ] && [ "$scheme" != "ss" ] && [ "$scheme" != "hy2" ] && [ "$scheme" != "hysteria" ] && [ "$scheme" != "hysteria2" ] && [ "$scheme" != "socks" ] && [ "$scheme" != "socks4" ] && [ "$scheme" != "socks5" ]; then
+        elif ! is_supported_proxy_scheme "$scheme"; then
           unsupported_flag="true"
           unsupported_reason="Podkop не поддерживает этот тип ссылки"
         fi
         [ -n "$name" ] || name="${scheme}"
         count=$((count + 1))
         [ -n "$name" ] || name="${scheme}-${count}"
-        group_name="$(jq -r --arg url "$url" '
-          first(.servers[]? | select(.url == $url) | .group) // "default"
-        ' "$prev_file" 2>/dev/null || printf 'default')"
-        had_prev_server="$(jq -r --arg url "$url" '
-          if any(.servers[]?; .url == $url) then "true" else "false" end
-        ' "$prev_file" 2>/dev/null || printf 'false')"
-        excluded_flag="$(jq -r --arg url "$url" '
-          first(.servers[]? | select(.url == $url) | .excluded) // false
-        ' "$prev_file" 2>/dev/null || printf 'false')"
-        if [ "$excluded_flag" != "true" ] && [ "$had_prev_server" != "true" ]; then
-          excluded_flag="$(jq -r --arg url "$url" '
-            if type == "array" then
-              any(.[]?; . == $url)
-            else
-              false
-            end
-          ' "$EXCLUDED_FILE" 2>/dev/null || printf 'false')"
-        fi
-        case "$excluded_flag" in
-          true|false) ;;
-          *) excluded_flag="false" ;;
-        esac
-        if [ "$maybe_unsupported_flag" = "true" ] && [ "$had_prev_server" != "true" ] && [ "$excluded_flag" != "true" ]; then
-          excluded_flag="true"
-        fi
-        [ "$unsupported_flag" = "true" ] && excluded_flag="true"
         jq -n \
-          --arg id "srv-$count" \
-          --arg tag "main-$count-out" \
+          --argjson profile "$profile" \
           --arg name "$name" \
           --arg scheme "$scheme" \
           --arg transport "$transport" \
@@ -954,15 +990,12 @@ parse_subscription() {
           --arg type_label "$type_label" \
           --arg link "$proxy_link" \
           --arg url "$url" \
-          --arg group "$group_name" \
           --arg maybe_unsupported_reason "$maybe_unsupported_reason" \
           --arg unsupported_reason "$unsupported_reason" \
           --argjson maybe_unsupported "$maybe_unsupported_flag" \
           --argjson unsupported "$unsupported_flag" \
-          --argjson excluded "$excluded_flag" \
           '{
-            id:$id,
-            tag:$tag,
+            profile:$profile,
             name:$name,
             scheme:$scheme,
             transport:$transport,
@@ -970,22 +1003,17 @@ parse_subscription() {
             type_label:$type_label,
             link:$link,
             url:$url,
-            group:$group,
             helper:false,
             maybe_unsupported:$maybe_unsupported,
             maybe_unsupported_reason:$maybe_unsupported_reason,
             unsupported:$unsupported,
-            unsupported_reason:$unsupported_reason,
-            excluded:$excluded
-          }' >> "$tmp_list"
+            unsupported_reason:$unsupported_reason
+          }' >> "$tmp_list" || parse_failed
         ;;
     esac
   done < "$parse_input_file"
 
   if [ "${count:-0}" -le 0 ] 2>/dev/null; then
-    rm -f "$tmp_list"
-    rm -f "$prev_file"
-    rm -f "$decoded_file" "$json_file" "$json_links_file"
     if [ "$source_url_changed" = "1" ]; then
       jq -n \
         --arg source_url "$source_url" \
@@ -1012,8 +1040,9 @@ parse_subscription() {
     return 1
   fi
 
-  tmp_dedup="$(mktemp)"
-  jq -s '
+  tmp_dedup="$(mktemp)" || parse_failed
+  jq -es --argjson count "$count" --rawfile previous "$prev_file" --rawfile excluded "$EXCLUDED_FILE" '
+    if length != $count then error("Неполный список серверов") else . end |
     def transport_rank:
       if .transport == "tcp" then 50
       elif .transport == "grpc" then 40
@@ -1032,15 +1061,52 @@ parse_subscription() {
     def server_score:
       unsupported_rank + transport_rank + security_rank;
 
-    unique_by(.url)
-    | to_entries
-    | map(.value + {
-        __index: .key,
-        __score: (.value | server_score)
-      })
-    | group_by(.name)
-    | map(sort_by([.__score, -.__index]) | last)
-    | sort_by(.__index)
+    def read_array:
+      if type == "array" then . else [] end;
+
+    # У старых исключений есть только URL. Имя можно восстановить до замены servers.json.
+    def migrate_exclusion($old; $current):
+      (if type == "string" then . else .url? end) as $url
+      | ($old | map(select(.url == $url))) as $known
+      | ($current | map(select(.url == $url))) as $matches
+      | if type == "string" then
+          if ($known | length) > 0 then
+            $known[] | select(.excluded == true) | {url,name}
+          elif ($matches | length) == 1 then $matches[0] | {url,name}
+          elif $matches == [] then $url
+          else empty end
+        else . end
+      | if ($known | length) == 1 and ($matches | length) == 1 and .name == $known[0].name
+        then .name = $matches[0].name
+        else . end;
+
+    # Повреждение одного файла не должно мешать восстановлению из другого.
+    (try ($previous | fromjson | .servers | read_array | map(objects)) catch []) as $servers
+    | (try ($excluded | fromjson | read_array) catch []) as $stored
+    # Только outbounds одного JSON-профиля конкурируют по рейтингу.
+    | group_by(.profile // [.url, .name])
+    | map(min_by([-(server_score), .url]))
+    | unique_by([.url, .name])
+    | . as $current
+    | ($stored | map(migrate_exclusion($servers; $current))) as $saved
+    | group_by(.url)
+    | map(
+        .[0].url as $url
+        | ($servers | map(select(.url == $url))) as $old
+        | (length == 1) as $single
+        | .[]
+        | .name as $name
+        | (if $single and ($old | length) == 1 then $old[0]
+           else first($old[] | select(.name == $name)) // null end) as $prev
+        | del(.profile)
+        | .previous_id = $prev.id
+        | .group = ($prev.group // "default")
+        | .excluded = (.unsupported or
+            (if $prev then $prev.excluded == true
+             else .maybe_unsupported or
+               any($saved[]; . == {url:$url,name:$name})
+             end))
+      )
     | to_entries
     | map(
         .value + {
@@ -1048,31 +1114,39 @@ parse_subscription() {
           tag: ("main-" + ((.key + 1) | tostring) + "-out")
         }
       )
-    | map(del(.__index, .__score))
-    | .[]
-  ' "$tmp_list" > "$tmp_dedup"
-  mv "$tmp_dedup" "$tmp_list"
-  count="$(jq -s 'length' "$tmp_list" 2>/dev/null || printf '0')"
-
+    | {servers:., migrated:(if $saved != $stored then $saved else null end)}
+  ' "$tmp_list" > "$tmp_dedup" || parse_failed
+  parsed_tmp="$(mktemp "$PARSED_FILE.XXXXXX")" || parse_failed
+  if jq -e '.migrated != null' "$tmp_dedup" >/dev/null; then
+    excluded_tmp="$(mktemp "$EXCLUDED_FILE.XXXXXX")" || parse_failed
+    jq -e '.migrated' "$tmp_dedup" > "$excluded_tmp" || parse_failed
+  fi
   updated_at="$(date +%s 2>/dev/null || printf '0')"
-  jq -s \
-    --argjson updated_at "$updated_at" \
-    --arg source_url "$source_url" \
-    --argjson count "$count" \
-    '{updated_at:$updated_at,source_url:$source_url,count:$count,servers:.}' "$tmp_list" > "$PARSED_FILE"
-  rm -f "$tmp_list"
-  rm -f "$prev_file"
-  rm -f "$decoded_file" "$json_file" "$json_links_file"
+  jq -e --argjson updated_at "$updated_at" --arg source_url "$source_url" '
+    .servers | select(length > 0) | {updated_at:$updated_at,source_url:$source_url,count:length,servers:map(del(.previous_id))}
+  ' "$tmp_dedup" > "$parsed_tmp" || parse_failed
+  with_podkop_apply_lock publish_subscription || parse_failed
   parse_subscription_meta
   clear_subscription_error
   log_msg "subscription parsed"
+)
+
+publish_export() {
+  local file="$1" json="$2" tmp
+  tmp="$(mktemp "$file.XXXXXX")" || return 1
+  if ! printf '%s\n' "$json" > "$tmp" || ! mv "$tmp" "$file"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  # Другой процесс может заменить файл сразу после публикации.
+  printf '%s\n' "$json"
 }
 
 export_active_server() {
   require_jq || return 1
   init_storage_files
 
-  active_id="$(config_get main active_server_id '')"
+  active_id="$(config_get main active_server_id '')" || return "$?"
   if [ -z "${active_id:-}" ]; then
     active_id="$(jq -r '
       first(
@@ -1080,7 +1154,7 @@ export_active_server() {
         | select((.excluded // false) != true and (.unsupported // false) != true)
         | .id
       ) // .servers[0].id // empty
-    ' "$PARSED_FILE")"
+    ' "$PARSED_FILE")" || return 1
   fi
 
   selected_json="$(jq -c --arg id "$active_id" '
@@ -1091,16 +1165,17 @@ export_active_server() {
       .servers[]?
       | select((.excluded // false) != true and (.unsupported // false) != true)
     ) // empty
-  ' "$PARSED_FILE")"
+  ' "$PARSED_FILE")" || return 1
 
-  if [ -n "${selected_json:-}" ] && printf '%s' "$selected_json" | jq -e . >/dev/null 2>&1; then
-    active_id="$(printf '%s' "$selected_json" | jq -r '.id // empty')"
+  if [ -n "${selected_json:-}" ]; then
+    active_id="$(printf '%s' "$selected_json" | jq -r '.id // empty')" || return 1
   else
     active_id=''
     selected_json='null'
   fi
 
-  jq -n \
+  local active_export
+  active_export="$(jq -n \
     --arg active_id "$active_id" \
     --arg generated_at "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf '')" \
     --argjson server "$selected_json" \
@@ -1110,16 +1185,15 @@ export_active_server() {
       generated_at: $generated_at,
       server: $server,
       meta: ($meta[0] // {})
-    }' > "$EXPORT_FILE"
-
-  cat "$EXPORT_FILE"
+    }')" || return 1
+  publish_export "$EXPORT_FILE" "$active_export"
 }
 
 sync_podkop_export() {
   require_jq || return 1
   init_storage_files
 
-  active_json="$(export_active_server)"
+  active_json="$(export_active_server)" || return "$?"
   [ -n "${active_json:-}" ] || return 1
 
   enabled_json="$(
@@ -1144,33 +1218,27 @@ sync_podkop_export() {
           }
         )
     ' "$PARSED_FILE"
-  )"
-  if ! printf '%s' "${enabled_json:-}" | jq -e . >/dev/null 2>&1; then
-    enabled_json='[]'
-  fi
-  if ! printf '%s' "${active_json:-}" | jq -e . >/dev/null 2>&1; then
-    active_json='{}'
-  fi
-  active_server_id="$(printf '%s' "$active_json" | jq -r '.active_server_id // empty')"
-  enabled_count="$(
-    printf '%s' "$enabled_json" | jq -r 'length' 2>/dev/null || printf '0'
-  )"
-  if [ "${enabled_count:-0}" -le 0 ] 2>/dev/null; then
+  )" || return 1
+  [ -n "$enabled_json" ] || return 1
+  active_server_id="$(printf '%s' "$active_json" | jq -r '.active_server_id // empty')" || return 1
+  enabled_count="$(printf '%s' "$enabled_json" | jq -er 'length')" || return 1
+  if [ "$enabled_count" -eq 0 ]; then
     active_server_id=''
   fi
   active_tag="$(
     printf '%s' "$enabled_json" | jq -r --arg id "$active_server_id" '
       first(.[]? | select(.id == $id) | .tag) // empty
     '
-  )"
-  selection_mode="$(config_get main selection_mode 'auto')"
+  )" || return 1
+  selection_mode="$(config_get main selection_mode 'auto')" || return "$?"
   podkop_node=""
   if [ "${enabled_count:-0}" -gt 0 ] 2>/dev/null; then
     podkop_node="main-urltest-out"
     [ "$selection_mode" = "manual" ] && podkop_node="$active_tag"
   fi
 
-  jq -n \
+  local podkop_export
+  podkop_export="$(jq -n \
     --arg mode "urltest" \
     --arg selection_mode "$selection_mode" \
     --arg active_server_id "$active_server_id" \
@@ -1186,24 +1254,203 @@ sync_podkop_export() {
       podkop_node: $podkop_node,
       enabled_servers: $enabled_servers,
       source: $source
-    }' > "$PODKOP_FILE"
+    }')" || return 1
+  publish_export "$PODKOP_FILE" "$podkop_export"
+}
 
-  cat "$PODKOP_FILE"
+with_podkop_apply_lock() (
+  local apply_uci_timeout="${PODKOP_UCI_TIMEOUT:-5}" limit
+  for limit in "$apply_uci_timeout" "${PODKOP_SERVICE_TIMEOUT:-60}" "${PODKOP_API_TIMEOUT:-5}"; do
+    case "$limit" in *[!0-9]*) exit 1 ;; esac
+    [ "$limit" -gt 0 ] || exit 1
+  done
+  local remaining="${PODKOP_LOCK_TIMEOUT:-30}"
+  ensure_runtime_dir || exit 1
+  exec 8>"$RUNTIME_DIR/apply.lock"
+  until flock -n 8; do
+    [ "$remaining" -gt 0 ] || exit 1
+    remaining=$((remaining - 1))
+    sleep 1
+  done
+  "$@"
+)
+
+podkop_uci() {
+  timeout -k 1 "${apply_uci_timeout:-5}" "$UCI_BIN" -q "$@"
+}
+
+podkop_config_matches() {
+  local section="$1" links="$2" current expected
+  shift 2
+  # Отсутствие proxy_string допустимо только при успешном чтении всей секции.
+  current="$(podkop_uci "$@" show "$section")" || {
+    case $? in 124|137) return 124 ;; *) return 2 ;; esac
+  }
+  # Порядок задаёт теги main-N-out. uci show экранирует каждый элемент как shell-строку.
+  expected="$(printf '%s' "$links" | jq -Rrs 'split("\n") | @sh')" || return 2
+  local line connection="" mode="" proxy="" list=""
+  while IFS= read -r line; do
+    case "$line" in
+      "$section.connection_type="*) connection="${line#*=}" ;;
+      "$section.proxy_config_type="*) mode="${line#*=}" ;;
+      "$section.proxy_string="*) proxy="${line#*=}" ;;
+      "$section.urltest_proxy_links="*) list="${line#*=}" ;;
+    esac
+  done <<EOF
+$current
+EOF
+  [ "$connection" = "'proxy'" ] && [ "$mode" = "'urltest'" ] &&
+    { [ -z "$proxy" ] || [ "$proxy" = "''" ]; } &&
+    [ "$list" = "$expected" ]
+}
+
+write_podkop_links() (
+  local section="$1" links="$2" link stage package current replacement=""
+  # Отдельное имя пакета исключает чужие изменения из /tmp/.uci.
+  stage="$(mktemp -d "$RUNTIME_DIR/uci.XXXXXX")" || exit 1
+  package="obhodiq_${stage##*.}"
+  trap 'rm -f "$replacement"; rm -rf "$stage"' EXIT
+  mkdir "$stage/delta" || exit 1
+  cp -p /etc/config/podkop "$stage/original" || exit 1
+  cp -p "$stage/original" "$stage/$package" || exit 1
+  section="$package.${section#podkop.}"
+  set -- -t "$stage/delta" -c "$stage"
+
+  podkop_uci "$@" set "$section.connection_type=proxy" || exit "$?"
+  podkop_uci "$@" set "$section.proxy_config_type=urltest" || exit "$?"
+  podkop_uci "$@" set "$section.proxy_string=" || exit "$?"
+  current="$(podkop_uci "$@" show "$section")" || exit "$?"
+  if printf '%s\n' "$current" | grep -Fq "$section.urltest_proxy_links="; then
+    podkop_uci "$@" delete "$section.urltest_proxy_links" || exit "$?"
+  fi
+  while IFS= read -r link; do
+    [ -n "$link" ] || continue
+    podkop_uci "$@" add_list "$section.urltest_proxy_links=$link" || exit "$?"
+  done <<EOF
+$links
+EOF
+  podkop_config_matches "$section" "$links" "$@" || exit "$?"
+  podkop_uci "$@" commit "$package" || exit "$?"
+  current="$(podkop_uci changes podkop)" || exit "$?"
+  [ -z "$current" ] || exit 75
+
+  # libuci блокирует сам файл. Пока ждали, другой commit мог заменить inode.
+  replacement="$(mktemp /etc/config/.obhodiq.XXXXXX)" || exit 1
+  cp -p "$stage/$package" "$replacement" || exit 1
+  exec 7</etc/config/podkop
+  timeout "$apply_uci_timeout" flock 7 || exit "$?"
+  [ /proc/self/fd/7 -ef /etc/config/podkop ] && cmp -s "$stage/original" /etc/config/podkop || exit 76
+  mv "$replacement" /etc/config/podkop
+)
+
+# Внешний commit очищает список изменений UCI и не берёт блокировку Obhodiq.
+verify_podkop_config() {
+  local section="$1" links="$2" changes status
+  changes="$(podkop_uci changes podkop)" || { status=$?; reason=uci_failed; return "$status"; }
+  [ -z "$changes" ] || { reason=uci_pending; return 1; }
+  podkop_config_matches "$section" "$links" || {
+    status=$?
+    uci_applied=false
+    reason=uci_failed
+    [ "$status" != 1 ] || reason=uci_conflict
+    return "$status"
+  }
+}
+
+apply_podkop_links() {
+  local section="podkop.$1" links="$2" pid previous attempt signature changes status
+  local stamp="$RUNTIME_DIR/podkop-applied"
+  previous="$(pidof sing-box || true)"
+  signature="$(printf '%s\n' "$section" "$links" | sha256sum)" || return 1
+
+  changes="$(podkop_uci changes podkop)" || return "$?"
+  [ -z "$changes" ] || { reason=uci_pending; return 1; }
+  if podkop_config_matches "$section" "$links"; then
+    uci_applied=true
+    # После неудачного reload UCI уже обновлён, а старый процесс может ещё работать.
+    [ -n "$previous" ] && [ "$(cat "$stamp" 2>/dev/null || true)" = "$previous $signature" ] && return 0
+  else
+    status=$?
+    [ "$status" = 1 ] || return "$status"
+    write_podkop_links "$section" "$links" || {
+      status=$?
+      case "$status" in
+        75) reason=uci_pending ;;
+        76) reason=uci_conflict; rm -f "$stamp" ;;
+      esac
+      return "$status"
+    }
+    uci_applied=true
+  fi
+
+  rm -f "$stamp" || return 1
+  has_podkop_service || return 1
+  local service_timeout="${PODKOP_SERVICE_TIMEOUT:-60}"
+  verify_podkop_config "$section" "$links" || return "$?"
+  if ! timeout -k 2 "$service_timeout" /etc/init.d/podkop reload 8>&- >/dev/null 2>&1; then
+    verify_podkop_config "$section" "$links" || return "$?"
+    timeout -k 2 "$service_timeout" /etc/init.d/podkop restart 8>&- >/dev/null 2>&1 || return 1
+  fi
+  attempt=0
+  while [ "$attempt" -lt 10 ]; do
+    pid="$(pidof sing-box || true)"
+    if [ -n "$pid" ] && [ "$pid" != "$previous" ]; then
+      verify_podkop_config "$section" "$links" || return "$?"
+      printf '%s\n' "$pid $signature" > "$stamp"
+      return
+    fi
+    attempt=$((attempt + 1))
+    sleep 1
+  done
+  return 1
 }
 
 write_podkop_apply_script() {
+  with_podkop_apply_lock prepare_podkop_apply
+}
+
+prepare_podkop_apply() {
   require_jq || return 1
   init_storage_files
 
-  podkop_json="$(sync_podkop_export)"
+  podkop_json="$(sync_podkop_export)" || return "$?"
   [ -n "${podkop_json:-}" ] || return 1
 
-  section_name="$(config_get main podkop_section_name 'main')"
-  active_tag="$(printf '%s' "$podkop_json" | jq -r '.active_tag // empty')"
-  podkop_node="$(printf '%s' "$podkop_json" | jq -r '.podkop_node // empty')"
+  selection_mode="$(printf '%s' "$podkop_json" | jq -r '.selection_mode')" || return 1
+  section_name="$(config_get main podkop_section_name 'main')" || return "$?"
+  active_tag="$(printf '%s' "$podkop_json" | jq -r '.active_tag // empty')" || return 1
+  podkop_node="$(printf '%s' "$podkop_json" | jq -r '.podkop_node // empty')" || return 1
+  local link address expected_count link_count=0
+  # Проверяем управляющие символы до подстановки в shell, где теряются завершающие переводы строк.
+  expected_count="$(
+    printf '%s' "$podkop_json" | jq -er '
+      .enabled_servers
+      | select(type == "array")
+      | select(all(.[]; .url | type == "string" and length > 0 and (explode | all(. >= 32 and . != 127))))
+      | length
+    '
+  )" || return 1
   enabled_links="$(
     printf '%s' "$podkop_json" | jq -r '.enabled_servers[]? | .url'
-  )"
+  )" || return 1
+
+  if [ -n "$enabled_links" ]; then
+    while IFS= read -r link; do
+      is_supported_proxy_scheme "${link%%://*}" || return 1
+      address="${link#*://}"
+      case "${address%%#*}" in
+        "$link"|""|[?]*|*[[:space:]]*) return 1 ;;
+      esac
+      link_count=$((link_count + 1))
+    done <<EOF
+$enabled_links
+EOF
+  fi
+  [ "$link_count" = "$expected_count" ] || return 1
+  enabled_count="$link_count"
+  if [ "$selection_mode" = manual ] && [ "$enabled_count" -gt 0 ]; then
+    [ -n "$active_tag" ] && [ "$active_tag" = "$podkop_node" ] || return 1
+  fi
 
   cat > "$PODKOP_UCI_SNIPPET_FILE" <<EOF
 config section '${section_name}'
@@ -1217,30 +1464,13 @@ EOF
     printf "        list urltest_proxy_links '%s'\n" "$link" >> "$PODKOP_UCI_SNIPPET_FILE"
   done
 
-  cat > "$PODKOP_APPLY_FILE" <<EOF
+  cat > "$PODKOP_APPLY_FILE.tmp" <<'EOF'
 #!/bin/sh
 set -eu
-uci -q set podkop.${section_name}.connection_type=proxy
-uci -q set podkop.${section_name}.proxy_config_type=urltest
-uci -q set podkop.${section_name}.proxy_string=''
-uci -q delete podkop.${section_name}.urltest_proxy_links || true
+exec /usr/bin/obhodiq apply-podkop
 EOF
-
-  printf '%s\n' "$enabled_links" | while IFS= read -r link; do
-    [ -n "$link" ] || continue
-    printf "uci -q add_list podkop.%s.urltest_proxy_links='%s'\n" "$section_name" "$link" >> "$PODKOP_APPLY_FILE"
-  done
-
-  cat >> "$PODKOP_APPLY_FILE" <<'EOF'
-uci -q commit podkop
-if [ -x /etc/init.d/podkop ]; then
-  /etc/init.d/podkop reload || /etc/init.d/podkop restart || true
-fi
-EOF
-
-  chmod +x "$PODKOP_APPLY_FILE"
-
-  enabled_count="$(printf '%s\n' "$enabled_links" | sed '/^$/d' | awk 'END{print NR+0}')"
+  chmod 700 "$PODKOP_APPLY_FILE.tmp" || return 1
+  mv "$PODKOP_APPLY_FILE.tmp" "$PODKOP_APPLY_FILE" || return 1
 
   jq -n \
     --arg section_name "$section_name" \
@@ -1260,140 +1490,144 @@ EOF
 }
 
 apply_podkop_config() {
+  with_podkop_apply_lock apply_podkop_config_locked
+}
+
+podkop_apply_api() {
+  local podkop_bin=podkop
+  [ ! -x /usr/bin/podkop ] || podkop_bin=/usr/bin/podkop
+  timeout -s KILL "${PODKOP_API_TIMEOUT:-5}" "$podkop_bin" clash_api "$@" 8>&-
+}
+
+select_podkop_proxy() {
+  local target="$1" proxies current attempt=0 status
+  while [ "$attempt" -lt 10 ]; do
+    status=0
+    proxies="$(podkop_apply_api get_proxies 2>/dev/null)" || status=$?
+    case "$status" in 124|137) return 124 ;; esac
+    if [ "$status" = 0 ] && current="$(printf '%s' "$proxies" | jq -er '.proxies["main-out"].now // empty' 2>/dev/null)"; then
+      if [ "$current" = "$target" ]; then
+        live_apply='{"success":true,"skipped":true}'
+        return 0
+      fi
+      break
+    fi
+    attempt=$((attempt + 1))
+    sleep 1
+  done
+  [ "$attempt" -lt 10 ] || return 1
+
+  attempt=0
+  while [ "$attempt" -lt 8 ]; do
+    status=0
+    verify_podkop_config "podkop.$section_name" "$enabled_links" || return "$?"
+    live_apply="$(podkop_apply_api set_group_proxy main-out "$target" 2>/dev/null)" || status=$?
+    case "$status" in 124|137) live_apply='{}'; return 124 ;; esac
+    live_apply="$(printf '%s' "$live_apply" | jq -cs 'first(.[] | objects) // {}' 2>/dev/null || printf '{}')"
+    if [ "$status" = 0 ] && printf '%s' "$live_apply" | jq -e '.success == true' >/dev/null 2>&1; then
+      return 0
+    fi
+    attempt=$((attempt + 1))
+    sleep 1
+  done
+  return 1
+}
+
+apply_podkop_config_locked() {
   require_jq || return 1
   init_storage_files
 
-  if [ "$(get_manager_enabled)" != "1" ]; then
-    jq -n '{
-      applied: false,
-      skipped: true,
-      reason: "manager_disabled"
-    }' > "$PODKOP_APPLY_RESULT_FILE"
-    return 0
-  fi
-
-  preview_json="$(write_podkop_apply_script)"
-  [ -n "${preview_json:-}" ] || return 1
-
-  section_name="$(printf '%s' "$preview_json" | jq -r '.section_name')"
-  active_tag="$(printf '%s' "$preview_json" | jq -r '.active_tag // empty')"
-  podkop_node="$(printf '%s' "$preview_json" | jq -r '.podkop_node // empty')"
-  enabled_count="$(printf '%s' "$preview_json" | jq -r '.enabled_count // 0')"
-  selection_mode="$(config_get main selection_mode 'auto')"
-  desired_proxy=""
-  if [ "${enabled_count:-0}" -gt 0 ] 2>/dev/null; then
-    desired_proxy="main-urltest-out"
-    [ "$selection_mode" = "manual" ] && [ -n "${active_tag:-}" ] && desired_proxy="$active_tag"
-  fi
-  enabled_links="$(
-    jq -r '.servers[] | select(.excluded != true and (.unsupported // false) != true and (.transport // "") != "xhttp") | .url' "$PARSED_FILE"
-  )"
-  live_apply='{}'
-
-  if has_uci; then
-    "$UCI_BIN" -q set "podkop.${section_name}.connection_type=proxy"
-    "$UCI_BIN" -q set "podkop.${section_name}.proxy_config_type=urltest"
-    "$UCI_BIN" -q set "podkop.${section_name}.proxy_string="
-    "$UCI_BIN" -q delete "podkop.${section_name}.urltest_proxy_links" >/dev/null 2>&1 || true
-    printf '%s\n' "$enabled_links" | while IFS= read -r link; do
-      [ -n "$link" ] || continue
-      "$UCI_BIN" -q add_list "podkop.${section_name}.urltest_proxy_links=${link}"
-    done
-    "$UCI_BIN" -q commit podkop
-
-    if has_podkop_service; then
-      /etc/init.d/podkop reload >/dev/null 2>&1 || /etc/init.d/podkop restart >/dev/null 2>&1 || true
-    fi
-
-    if has_podkop_cmd; then
-      ready_try=0
-      while [ "$ready_try" -lt 10 ]; do
-        if podkop_exec clash_api get_proxies >/dev/null 2>&1; then
-          break
+  local uci_applied=false reason="" live_apply='{}' desired_proxy=""
+  local section_name="" active_tag="" podkop_node="" selection_mode="" enabled_count=0
+  local manager_enabled status=0
+  manager_enabled="$(get_manager_enabled)" || status=$?
+  if [ "$status" != 0 ]; then
+    reason=prepare_failed
+  elif [ "$manager_enabled" != 1 ]; then
+    reason=manager_disabled
+  else
+    prepare_podkop_apply >/dev/null || status=$?
+    if [ "$status" != 0 ]; then
+      reason=prepare_failed
+    elif [ "$enabled_count" -eq 0 ]; then
+      # Podkop останавливает sing-box до проверки обязательных ссылок URLTest.
+      reason=no_enabled_servers
+    elif ! has_uci; then
+      reason=uci_unavailable
+    else
+      apply_podkop_links "$section_name" "$enabled_links" || status=$?
+      if [ "$status" != 0 ]; then
+        if [ "$uci_applied" = true ]; then
+          reason="${reason:-reload_failed}"
+        else
+          reason="${reason:-uci_failed}"
         fi
-        ready_try=$((ready_try + 1))
-        sleep 1
-      done
+      elif ! has_podkop_cmd; then
+        reason=podkop_unavailable
+      fi
+    fi
+  fi
+  case "$status" in 124|137) reason=uci_timeout ;; esac
 
-      if [ -n "${desired_proxy:-}" ]; then
-        apply_try=0
-        while [ "$apply_try" -lt 8 ]; do
-          live_apply="$(podkop_exec clash_api set_group_proxy main-out "$desired_proxy" 2>/dev/null || printf '{}')"
-          if printf '%s' "$live_apply" | jq -e '.success == true' >/dev/null 2>&1; then
-            break
-          fi
-          apply_try=$((apply_try + 1))
-          sleep 1
-        done
+  if [ -z "$reason" ]; then
+    desired_proxy="$podkop_node"
+    status=0
+    select_podkop_proxy "$desired_proxy" || status=$?
+    if [ "$status" = 0 ]; then
+      verify_podkop_config "podkop.$section_name" "$enabled_links" || status=$?
+    fi
+    if [ "$status" != 0 ]; then
+      if [ -n "$reason" ]; then
+        rm -f "$RUNTIME_DIR/podkop-applied"
+        case "$status" in 124|137) reason=uci_timeout ;; esac
+      elif [ "$status" = 124 ]; then
+        reason=api_timeout
+      else
+        reason=selection_failed
       fi
     fi
 
-    if printf '%s' "${live_apply:-}" | jq -e . >/dev/null 2>&1; then
-      live_apply="$(printf '%s' "$live_apply" | jq -c . 2>/dev/null | head -n 1)"
-    else
-      live_apply='{}'
-    fi
-    [ -n "${live_apply:-}" ] || live_apply='{}'
-
-    jq -n \
-      --arg applied "true" \
-      --argjson updated_at "$(date +%s 2>/dev/null || printf '0')" \
-      --arg section_name "$section_name" \
-      --arg active_tag "$active_tag" \
-      --arg podkop_node "$podkop_node" \
-      --arg selection_mode "$selection_mode" \
-      --arg desired_proxy "$desired_proxy" \
-      --arg enabled_count "$enabled_count" \
-      --argjson live_apply "$live_apply" \
-      --arg script_path "$PODKOP_APPLY_FILE" \
-      --arg uci_snippet_path "$PODKOP_UCI_SNIPPET_FILE" \
-      '{
-        applied: ($applied == "true"),
-        updated_at: $updated_at,
-        section_name: $section_name,
-        active_tag: $active_tag,
-        podkop_node: $podkop_node,
-        selection_mode: $selection_mode,
-      desired_proxy: $desired_proxy,
-        live_apply: $live_apply,
-        enabled_count: ($enabled_count | tonumber),
-        script_path: $script_path,
-        uci_snippet_path: $uci_snippet_path
-      }' > "$PODKOP_APPLY_RESULT_FILE"
-
-    if has_podkop_cmd; then
+    if [ -z "$reason" ] || [ "$reason" = selection_failed ]; then
       (
+        exec 8>&-
         /usr/bin/obhodiq refresh-latency >/tmp/obhodiq-auto-latency.log 2>&1 \
           || obhodiq refresh-latency >/tmp/obhodiq-auto-latency.log 2>&1 \
           || true
       ) &
     fi
-  else
-    jq -n \
-      --arg applied "false" \
-      --argjson updated_at "$(date +%s 2>/dev/null || printf '0')" \
-      --arg section_name "$section_name" \
-      --arg active_tag "$active_tag" \
-      --arg podkop_node "$podkop_node" \
-      --arg selection_mode "$selection_mode" \
-      --arg desired_proxy "$desired_proxy" \
-      --arg enabled_count "$enabled_count" \
-      --arg script_path "$PODKOP_APPLY_FILE" \
-      --arg uci_snippet_path "$PODKOP_UCI_SNIPPET_FILE" \
-      '{
-        applied: ($applied == "true"),
-        updated_at: $updated_at,
-        section_name: $section_name,
-        active_tag: $active_tag,
-        podkop_node: $podkop_node,
-        selection_mode: $selection_mode,
-        desired_proxy: $desired_proxy,
-        live_apply: {},
-        enabled_count: ($enabled_count | tonumber),
-        script_path: $script_path,
-        uci_snippet_path: $uci_snippet_path
-      }' > "$PODKOP_APPLY_RESULT_FILE"
   fi
 
+  jq -n \
+    --arg reason "$reason" \
+    --argjson uci_applied "$uci_applied" \
+    --argjson updated_at "$(date +%s 2>/dev/null || printf '0')" \
+    --arg section_name "$section_name" \
+    --arg active_tag "$active_tag" \
+    --arg podkop_node "$podkop_node" \
+    --arg selection_mode "$selection_mode" \
+    --arg desired_proxy "$desired_proxy" \
+    --arg enabled_count "$enabled_count" \
+    --argjson live_apply "$live_apply" \
+    --arg script_path "$PODKOP_APPLY_FILE" \
+    --arg uci_snippet_path "$PODKOP_UCI_SNIPPET_FILE" \
+    '{
+      applied: ($reason == ""),
+      uci_applied: $uci_applied,
+      updated_at: $updated_at,
+      section_name: $section_name,
+      active_tag: $active_tag,
+      podkop_node: $podkop_node,
+      selection_mode: $selection_mode,
+      desired_proxy: $desired_proxy,
+      live_apply: $live_apply,
+      enabled_count: ($enabled_count | tonumber),
+      script_path: $script_path,
+      uci_snippet_path: $uci_snippet_path
+    } + (if $reason == "" then {} else {reason: $reason} end)
+      + (if $reason == "manager_disabled" then {skipped: true} else {} end)' \
+    > "$PODKOP_APPLY_RESULT_FILE.tmp" || return 1
+  mv "$PODKOP_APPLY_RESULT_FILE.tmp" "$PODKOP_APPLY_RESULT_FILE" || return 1
+  [ "$reason" != manager_disabled ] || return 0
   cat "$PODKOP_APPLY_RESULT_FILE"
+  [ -z "$reason" ] || [ "$reason" = uci_unavailable ]
 }

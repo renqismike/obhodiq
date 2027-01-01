@@ -1253,6 +1253,10 @@ return view.extend({
       }, [liveServer ? formatPing(liveServer.latency) : t('none')]));
       tableBody.appendChild(autoRow);
 
+      var nameCounts = Object.create(null);
+      (data.servers || []).forEach(function (srv) {
+        nameCounts[srv.name] = (nameCounts[srv.name] || 0) + 1;
+      });
       (data.servers || []).forEach(function (srv) {
         var enabled = state.pendingEnabled[srv.id] !== false;
         var isUnsupported = !!srv.unsupported;
@@ -1261,6 +1265,9 @@ return view.extend({
         var isMaybeUnsupported = !!srv.maybe_unsupported;
         var subtitle = [];
 
+        if (nameCounts[srv.name] > 1) {
+          subtitle.push(srv.id);
+        }
         if (isManualSelected) {
           subtitle.push(t('manual_selected'));
         }

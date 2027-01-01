@@ -12,7 +12,7 @@ include $(INCLUDE_DIR)/package.mk
 define Package/obhodiq
 	SECTION:=net
 	CATEGORY:=Network
-	DEPENDS:=+podkop +curl +jq +coreutils-base64
+	DEPENDS:=+podkop +curl +jq +coreutils-base64 +coreutils-timeout
 	TITLE:=Obhodiq subscription manager for Podkop
 	PKGARCH:=all
 endef

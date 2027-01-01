@@ -7,7 +7,7 @@ save_state_json() {
 }
 
 get_manager_enabled() {
-  value="$(config_get main enabled '1')"
+  value="$(config_get main enabled '1')" || return "$?"
   case "$value" in
     0|false|off|disabled) printf '%s\n' '0' ;;
     *) printf '%s\n' '1' ;;
@@ -64,8 +64,8 @@ set_active_server() {
     return 1
   }
 
-  config_set main active_server_id "$server_id"
-  save_state_json "$server_json"
+  config_set main active_server_id "$server_id" || return 1
+  save_state_json "$server_json" || return 1
   log_msg "active server set: $server_id"
 }
 
@@ -81,7 +81,7 @@ set_selection_mode() {
       ;;
   esac
 
-  config_set main selection_mode "$mode"
+  config_set main selection_mode "$mode" || return 1
   log_msg "selection mode set: $mode"
 }
 
@@ -113,6 +113,15 @@ set_server_group() {
   log_msg "group updated: $server_id -> $group_name"
 }
 
+save_excluded_servers() {
+  tmp_file="$(mktemp)"
+  jq '
+    [.servers[]? | select(.excluded == true and (.url | type == "string" and length > 0))
+     | {url,name}] | unique
+  ' "$PARSED_FILE" > "$tmp_file"
+  mv "$tmp_file" "$EXCLUDED_FILE"
+}
+
 set_server_excluded() {
   require_jq || return 1
   init_storage_files
@@ -126,16 +135,7 @@ set_server_excluded() {
   ' "$PARSED_FILE" > "$tmp_file"
   mv "$tmp_file" "$PARSED_FILE"
 
-  jq '
-    [
-      .servers[]?
-      | select(.excluded == true)
-      | .url
-      | select(type == "string" and length > 0)
-    ]
-    | unique
-  ' "$PARSED_FILE" > "$tmp_file"
-  mv "$tmp_file" "$EXCLUDED_FILE"
+  save_excluded_servers
 
   log_msg "excluded updated: $server_id -> $excluded_flag"
 }
@@ -157,22 +157,13 @@ set_enabled_servers_map() {
       | if ($server.unsupported // false) == true then
         .excluded = true
       else
-        .excluded = (if ($enabled_map[$server.id] // true) then false else true end)
+        .excluded = ($enabled_map[$server.id] == false)
       end
     )
   ' "$PARSED_FILE" > "$tmp_file"
   mv "$tmp_file" "$PARSED_FILE"
 
-  jq '
-    [
-      .servers[]?
-      | select(.excluded == true)
-      | .url
-      | select(type == "string" and length > 0)
-    ]
-    | unique
-  ' "$PARSED_FILE" > "$tmp_file"
-  mv "$tmp_file" "$EXCLUDED_FILE"
+  save_excluded_servers
 
   log_msg "enabled map updated"
 }
@@ -196,16 +187,7 @@ set_disabled_server_ids() {
   ' "$PARSED_FILE" > "$tmp_file"
   mv "$tmp_file" "$PARSED_FILE"
 
-  jq '
-    [
-      .servers[]?
-      | select(.excluded == true)
-      | .url
-      | select(type == "string" and length > 0)
-    ]
-    | unique
-  ' "$PARSED_FILE" > "$tmp_file"
-  mv "$tmp_file" "$EXCLUDED_FILE"
+  save_excluded_servers
 
   log_msg "disabled ids updated"
 }
