@@ -7,7 +7,7 @@ image="${OPENWRT_TEST_IMAGE:-}"
 if [ -z "$image" ]; then
   image="$(docker build -q - <<'EOF'
 FROM openwrt/rootfs:armsr-armv8-25.12.7
-RUN apk update && apk add jq
+RUN apk update && apk add jq coreutils-timeout
 EOF
 )"
 fi
@@ -20,6 +20,7 @@ set -eu
 . /usr/lib/obhodiq/common.sh
 . /usr/lib/obhodiq/storage.sh
 . /usr/lib/obhodiq/subscription.sh
+command -v timeout >/dev/null
 init_storage_files
 echo 'config section main' >/etc/config/podkop
 echo 'config section main' >/etc/config/obhodiq
@@ -27,19 +28,27 @@ ln -s /bin/busybox /tmp/sing-box
 cat >/etc/init.d/podkop <<'EOF'
 #!/bin/ash
 echo "$1" >>/tmp/events
+[ ! -f /tmp/hang-service ] || sleep 30
 [ ! -f /tmp/fail ] || exit 1
+if [ -f /tmp/before-restart ]; then
+  ash /tmp/commit-other
+  exit 1
+fi
 killall sing-box 2>/dev/null || true
 echo main-urltest-out >/tmp/selected
 (exec -a sleep /tmp/sing-box 180) &
 sleep 1
+[ ! -f /tmp/after-reload ] || ash /tmp/commit-other
 EOF
 cat >/usr/bin/podkop <<'EOF'
 #!/bin/sh
 echo "$*" >>/tmp/live
+[ ! -f "/tmp/hang-$2" ] || sleep 30
 if [ "$2" = set_group_proxy ] && [ -f /tmp/live-fail ]; then
   echo '{"success":false}'
   exit 1
 fi
+if [ -f "/tmp/conflict-$2" ]; then ash /tmp/commit-other || exit 1; fi
 if [ "$2" = get_proxies ]; then
   jq -n --arg now "$(cat /tmp/selected)" '{proxies:{"main-out":{now:$now}}}'
 else
@@ -186,6 +195,169 @@ for opt in connection_type proxy_config_type proxy_string; do
   uci commit podkop
   case_name="$opt" changed "$b"
 done
+cat >/tmp/uci-fail <<'EOF'
+#!/bin/sh
+case "${6:-}" in
+  set) [ ! -f /tmp/hang-uci ] || sleep 30 ;;
+  commit) [ ! -f /tmp/fail-commit ] || exit 1 ;;
+  add_list)
+    if [ -f /tmp/first-link ]; then
+      uci show podkop >/tmp/during
+      exit 1
+    fi
+    touch /tmp/first-link ;;
+esac
+exec /sbin/uci "$@"
+EOF
+chmod +x /tmp/uci-fail
+base="$(snapshot)"
+uci show podkop >/tmp/before
+pending="$(uci changes podkop)"
+servers "$a" "$c"
+if UCI_BIN=/tmp/uci-fail apply; then exit 1; fi
+[ "$(cat /tmp/before)" = "$(cat /tmp/during)" ]
+[ "$(cat /tmp/before)" = "$(uci show podkop)" ]
+[ "$(uci changes podkop)" = "$pending" ]
+[ "$base" = "$(snapshot)" ]
+echo "OK partial write isolated"
+
+uci set podkop.main.external=pending
+if apply; then exit 1; fi
+jq -e '.reason == "uci_pending"' "$PODKOP_APPLY_RESULT_FILE" >/dev/null
+[ "$(uci get podkop.main.external)" = pending ]
+[ "$base" = "$(snapshot)" ]
+uci revert podkop.main.external
+echo "OK unrelated pending changes"
+
+rm -f /tmp/first-link
+started="$(date +%s)"
+touch /tmp/hang-uci
+if UCI_BIN=/tmp/uci-fail PODKOP_UCI_TIMEOUT=1 apply; then exit 1; fi
+rm /tmp/hang-uci
+[ "$(( $(date +%s) - started ))" -lt 10 ]
+jq -e '.reason == "uci_timeout"' "$PODKOP_APPLY_RESULT_FILE" >/dev/null
+[ -z "$(uci changes podkop)" ]
+[ "$base" = "$(snapshot)" ]
+echo "OK UCI timeout"
+
+touch /tmp/fail-commit
+servers "$a"
+if UCI_BIN=/tmp/uci-fail apply; then exit 1; fi
+jq -e '.applied == false and .uci_applied == false' "$PODKOP_APPLY_RESULT_FILE" >/dev/null
+[ -z "$(uci changes podkop)" ]
+[ "$base" = "$(snapshot)" ]
+[ -z "$(find /etc/config -name '.obhodiq.*')" ]
+[ -z "$(find "$RUNTIME_DIR" -name 'uci.*')" ]
+apply
+podkop_config_matches podkop.main "$a"
+echo "OK commit retry"
+
+cat >/tmp/uci-race <<'EOF'
+#!/bin/ash
+if [ "${6:-}" = commit ]; then
+  uci set podkop.main.external=unsaved
+  /sbin/uci "$@" || exit 1
+  uci set podkop.main.proxy_string=later
+  exit 0
+fi
+exec /sbin/uci "$@"
+EOF
+chmod +x /tmp/uci-race
+servers "$c"
+before="$(wc -l </tmp/events)"
+if UCI_BIN=/tmp/uci-race apply; then exit 1; fi
+jq -e '.reason == "uci_pending" and .uci_applied == false' "$PODKOP_APPLY_RESULT_FILE" >/dev/null
+[ "$(uci get podkop.main.external)" = unsaved ]
+[ "$(uci get podkop.main.proxy_string)" = later ]
+if grep -qE 'external|proxy_string' /etc/config/podkop; then exit 1; fi
+[ "$(wc -l </tmp/events)" = "$before" ]
+uci revert podkop.main.external
+uci revert podkop.main.proxy_string
+apply
+podkop_config_matches podkop.main "$c"
+echo "OK concurrent edits during commit"
+
+cat >/tmp/commit-other <<'EOF'
+#!/bin/ash
+set -e
+uci delete podkop.main.urltest_proxy_links
+uci add_list podkop.main.urltest_proxy_links=vless://other.example
+uci commit podkop
+EOF
+cat >/tmp/uci-commit <<'EOF'
+#!/bin/ash
+if [ "${6:-}" = commit ]; then
+  if [ -f /tmp/early ]; then
+    ash /tmp/commit-other || exit 1
+    exec /sbin/uci "$@"
+  fi
+  /sbin/uci "$@" || exit 1
+  exec ash /tmp/commit-other
+fi
+exec /sbin/uci "$@"
+EOF
+chmod +x /tmp/uci-commit
+check_conflict() {
+  jq -e '.reason == "uci_conflict" and .applied == false and .uci_applied == false' "$PODKOP_APPLY_RESULT_FILE" >/dev/null
+  [ ! -e "$RUNTIME_DIR/podkop-applied" ]
+  [ "$(uci get podkop.main.urltest_proxy_links)" = vless://other.example ]
+  [ "$(wc -l </tmp/live)" = "$live_before" ]
+}
+servers "$a"
+sleep 1
+live_before="$(wc -l </tmp/live)"
+before="$(wc -l </tmp/events)"
+if UCI_BIN=/tmp/uci-commit apply; then exit 1; fi
+check_conflict
+[ "$(wc -l </tmp/events)" = "$before" ]
+apply
+podkop_config_matches podkop.main "$a"
+echo "OK concurrent commit before reload"
+
+touch /tmp/early
+servers "$b"
+sleep 1
+live_before="$(wc -l </tmp/live)"
+if UCI_BIN=/tmp/uci-commit apply; then exit 1; fi
+check_conflict
+rm /tmp/early
+apply
+podkop_config_matches podkop.main "$b"
+echo "OK concurrent commit before local commit"
+
+for action in get_proxies set_group_proxy; do
+  echo main-1-out >/tmp/selected
+  puts="$(grep -c set_group_proxy /tmp/live)"
+  touch "/tmp/conflict-$action"
+  if apply; then exit 1; fi
+  rm "/tmp/conflict-$action"
+  jq -e '.reason == "uci_conflict" and .applied == false' "$PODKOP_APPLY_RESULT_FILE" >/dev/null
+  [ ! -e "$RUNTIME_DIR/podkop-applied" ]
+  if [ "$action" = get_proxies ]; then
+    [ "$(grep -c set_group_proxy /tmp/live)" = "$puts" ]
+  fi
+  apply
+  podkop_config_matches podkop.main "$b"
+  echo "OK concurrent commit during $action"
+done
+
+for point in before-restart after-reload; do
+  servers "$b" "$c"
+  sleep 1
+  live_before="$(wc -l </tmp/live)"
+  before="$(wc -l </tmp/events)"
+  touch "/tmp/$point"
+  if apply; then exit 1; fi
+  rm "/tmp/$point"
+  check_conflict
+  [ "$(wc -l </tmp/events)" -eq "$((before + 1))" ]
+  apply
+  podkop_config_matches podkop.main "$(printf '%s\n' "$b" "$c")"
+  echo "OK concurrent commit $point"
+  servers "$a"
+  apply
+done
+
 # Старый экспорт не должен подменять результат текущего вызова при чтении с диска.
 (
   cp "$PODKOP_FILE" /tmp/old-podkop
@@ -216,14 +388,65 @@ echo "OK export snapshot"
 /usr/bin/obhodiq export-active | jq -e --arg url "$c" '.server.url == $url' >/dev/null
 echo "OK concurrent export lock"
 
+cat >/tmp/uci-read <<'EOF'
+#!/bin/ash
+if [ "$3" = "$HANG_KEY" ]; then
+  [ ! -f /tmp/read-error ] || exit 1
+  [ "$HANG_KEY" != podkop.main ] || [ "$2" != show ] || sleep 30
+  [ "$2" != get ] || sleep 30
+fi
+exec /sbin/uci "$@"
+EOF
+chmod +x /tmp/uci-read
+uci set podkop.main.proxy_string=wrong
+uci commit podkop
+base="$(snapshot)"
+touch /tmp/read-error
+if HANG_KEY=podkop.main UCI_BIN=/tmp/uci-read apply; then exit 1; fi
+jq -e '.reason == "uci_failed"' "$PODKOP_APPLY_RESULT_FILE" >/dev/null
+[ "$base" = "$(snapshot)" ]
+rm /tmp/read-error
+echo "OK section read error"
+for key in podkop.main obhodiq.main.enabled obhodiq.main.active_server_id obhodiq.main.selection_mode obhodiq.main.podkop_section_name; do
+  export HANG_KEY="$key"
+  if UCI_BIN=/tmp/uci-read PODKOP_UCI_TIMEOUT=1 apply; then exit 1; fi
+  jq -e '.applied == false and .reason == "uci_timeout"' "$PODKOP_APPLY_RESULT_FILE" >/dev/null
+  [ "$base" = "$(snapshot)" ]
+  echo "OK read timeout $key"
+done
+PODKOP_LOCK_TIMEOUT=1 apply
+podkop_config_matches podkop.main "$c"
+
+
 (
   exec 9>"$RUNTIME_DIR/apply.lock"
   flock 9
-  if PODKOP_LOCK_TIMEOUT=1 apply; then exit 1; fi
+  for limit in 0 1; do
+    status=0
+    PODKOP_LOCK_TIMEOUT="$limit" timeout 5 /usr/bin/obhodiq apply-podkop >/dev/null 9>&- || status=$?
+    [ "$status" = 1 ]
+  done
 )
 apply
 echo "OK lock timeout"
 
+for action in get_proxies set_group_proxy; do
+  echo main-1-out >/tmp/selected
+  touch "/tmp/hang-$action"
+  if PODKOP_API_TIMEOUT=1 apply; then exit 1; fi
+  jq -e '.reason == "api_timeout" and .uci_applied' "$PODKOP_APPLY_RESULT_FILE" >/dev/null
+  rm "/tmp/hang-$action"
+  PODKOP_LOCK_TIMEOUT=1 apply
+  echo "OK timeout $action"
+done
+servers "$b"
+touch /tmp/hang-service
+if PODKOP_SERVICE_TIMEOUT=1 apply; then exit 1; fi
+jq -e '.reason == "reload_failed" and .uci_applied' "$PODKOP_APPLY_RESULT_FILE" >/dev/null
+rm /tmp/hang-service
+PODKOP_LOCK_TIMEOUT=1 apply
+podkop_config_matches podkop.main "$b"
+echo "OK service timeout"
 base="$(snapshot)"
 echo '{' >"$PARSED_FILE"
 if apply 2>/dev/null; then exit 1; fi

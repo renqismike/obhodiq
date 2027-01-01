@@ -1200,6 +1200,11 @@ sync_podkop_export() {
 }
 
 with_podkop_apply_lock() (
+  local apply_uci_timeout="${PODKOP_UCI_TIMEOUT:-5}" limit
+  for limit in "$apply_uci_timeout" "${PODKOP_SERVICE_TIMEOUT:-60}" "${PODKOP_API_TIMEOUT:-5}"; do
+    case "$limit" in *[!0-9]*) exit 1 ;; esac
+    [ "$limit" -gt 0 ] || exit 1
+  done
   local remaining="${PODKOP_LOCK_TIMEOUT:-30}"
   ensure_runtime_dir || exit 1
   exec 8>"$RUNTIME_DIR/apply.lock"
@@ -1212,12 +1217,16 @@ with_podkop_apply_lock() (
 )
 
 podkop_uci() {
-  "$UCI_BIN" -q "$@"
+  timeout -k 1 "${apply_uci_timeout:-5}" "$UCI_BIN" -q "$@"
 }
 
 podkop_config_matches() {
   local section="$1" links="$2" current expected
-  current="$(podkop_uci show "$section")" || return 2
+  shift 2
+  # Отсутствие proxy_string допустимо только при успешном чтении всей секции.
+  current="$(podkop_uci "$@" show "$section")" || {
+    case $? in 124|137) return 124 ;; *) return 2 ;; esac
+  }
   # Порядок задаёт теги main-N-out. uci show экранирует каждый элемент как shell-строку.
   expected="$(printf '%s' "$links" | jq -Rrs 'split("\n") | @sh')" || return 2
   local line connection="" mode="" proxy="" list=""
@@ -1236,22 +1245,57 @@ EOF
     [ "$list" = "$expected" ]
 }
 
-write_podkop_links() {
-  local section="$1" links="$2" link current
-  podkop_uci set "$section.connection_type=proxy" || return 1
-  podkop_uci set "$section.proxy_config_type=urltest" || return 1
-  podkop_uci set "$section.proxy_string=" || return 1
-  current="$(podkop_uci show "$section")" || return 1
+write_podkop_links() (
+  local section="$1" links="$2" link stage package current replacement=""
+  # Отдельное имя пакета исключает чужие изменения из /tmp/.uci.
+  stage="$(mktemp -d "$RUNTIME_DIR/uci.XXXXXX")" || exit 1
+  package="obhodiq_${stage##*.}"
+  trap 'rm -f "$replacement"; rm -rf "$stage"' EXIT
+  mkdir "$stage/delta" || exit 1
+  cp -p /etc/config/podkop "$stage/original" || exit 1
+  cp -p "$stage/original" "$stage/$package" || exit 1
+  section="$package.${section#podkop.}"
+  set -- -t "$stage/delta" -c "$stage"
+
+  podkop_uci "$@" set "$section.connection_type=proxy" || exit "$?"
+  podkop_uci "$@" set "$section.proxy_config_type=urltest" || exit "$?"
+  podkop_uci "$@" set "$section.proxy_string=" || exit "$?"
+  current="$(podkop_uci "$@" show "$section")" || exit "$?"
   if printf '%s\n' "$current" | grep -Fq "$section.urltest_proxy_links="; then
-    podkop_uci delete "$section.urltest_proxy_links" || return 1
+    podkop_uci "$@" delete "$section.urltest_proxy_links" || exit "$?"
   fi
   while IFS= read -r link; do
-    podkop_uci add_list "$section.urltest_proxy_links=$link" || return 1
+    [ -n "$link" ] || continue
+    podkop_uci "$@" add_list "$section.urltest_proxy_links=$link" || exit "$?"
   done <<EOF
 $links
 EOF
-  podkop_config_matches "$section" "$links" || return 1
-  podkop_uci commit podkop
+  podkop_config_matches "$section" "$links" "$@" || exit "$?"
+  podkop_uci "$@" commit "$package" || exit "$?"
+  current="$(podkop_uci changes podkop)" || exit "$?"
+  [ -z "$current" ] || exit 75
+
+  # libuci блокирует сам файл. Пока ждали, другой commit мог заменить inode.
+  replacement="$(mktemp /etc/config/.obhodiq.XXXXXX)" || exit 1
+  cp -p "$stage/$package" "$replacement" || exit 1
+  exec 7</etc/config/podkop
+  timeout "$apply_uci_timeout" flock 7 || exit "$?"
+  [ /proc/self/fd/7 -ef /etc/config/podkop ] && cmp -s "$stage/original" /etc/config/podkop || exit 76
+  mv "$replacement" /etc/config/podkop
+)
+
+# Внешний commit очищает список изменений UCI и не берёт блокировку Obhodiq.
+verify_podkop_config() {
+  local section="$1" links="$2" changes status
+  changes="$(podkop_uci changes podkop)" || { status=$?; reason=uci_failed; return "$status"; }
+  [ -z "$changes" ] || { reason=uci_pending; return 1; }
+  podkop_config_matches "$section" "$links" || {
+    status=$?
+    uci_applied=false
+    reason=uci_failed
+    [ "$status" != 1 ] || reason=uci_conflict
+    return "$status"
+  }
 }
 
 apply_podkop_links() {
@@ -1269,18 +1313,30 @@ apply_podkop_links() {
   else
     status=$?
     [ "$status" = 1 ] || return "$status"
-    write_podkop_links "$section" "$links" || return "$?"
+    write_podkop_links "$section" "$links" || {
+      status=$?
+      case "$status" in
+        75) reason=uci_pending ;;
+        76) reason=uci_conflict; rm -f "$stamp" ;;
+      esac
+      return "$status"
+    }
     uci_applied=true
   fi
 
   rm -f "$stamp" || return 1
   has_podkop_service || return 1
-  /etc/init.d/podkop reload 8>&- >/dev/null 2>&1 ||
-    /etc/init.d/podkop restart 8>&- >/dev/null 2>&1 || return 1
+  local service_timeout="${PODKOP_SERVICE_TIMEOUT:-60}"
+  verify_podkop_config "$section" "$links" || return "$?"
+  if ! timeout -k 2 "$service_timeout" /etc/init.d/podkop reload 8>&- >/dev/null 2>&1; then
+    verify_podkop_config "$section" "$links" || return "$?"
+    timeout -k 2 "$service_timeout" /etc/init.d/podkop restart 8>&- >/dev/null 2>&1 || return 1
+  fi
   attempt=0
   while [ "$attempt" -lt 10 ]; do
     pid="$(pidof sing-box || true)"
     if [ -n "$pid" ] && [ "$pid" != "$previous" ]; then
+      verify_podkop_config "$section" "$links" || return "$?"
       printf '%s\n' "$pid $signature" > "$stamp"
       return
     fi
@@ -1378,11 +1434,18 @@ apply_podkop_config() {
   with_podkop_apply_lock apply_podkop_config_locked
 }
 
+podkop_apply_api() {
+  local podkop_bin=podkop
+  [ ! -x /usr/bin/podkop ] || podkop_bin=/usr/bin/podkop
+  timeout -s KILL "${PODKOP_API_TIMEOUT:-5}" "$podkop_bin" clash_api "$@" 8>&-
+}
+
 select_podkop_proxy() {
   local target="$1" proxies current attempt=0 status
   while [ "$attempt" -lt 10 ]; do
     status=0
-    proxies="$(podkop_exec clash_api get_proxies 2>/dev/null)" || status=$?
+    proxies="$(podkop_apply_api get_proxies 2>/dev/null)" || status=$?
+    case "$status" in 124|137) return 124 ;; esac
     if [ "$status" = 0 ] && current="$(printf '%s' "$proxies" | jq -er '.proxies["main-out"].now // empty' 2>/dev/null)"; then
       if [ "$current" = "$target" ]; then
         live_apply='{"success":true,"skipped":true}'
@@ -1398,7 +1461,9 @@ select_podkop_proxy() {
   attempt=0
   while [ "$attempt" -lt 8 ]; do
     status=0
-    live_apply="$(podkop_exec clash_api set_group_proxy main-out "$target" 2>/dev/null)" || status=$?
+    verify_podkop_config "podkop.$section_name" "$enabled_links" || return "$?"
+    live_apply="$(podkop_apply_api set_group_proxy main-out "$target" 2>/dev/null)" || status=$?
+    case "$status" in 124|137) live_apply='{}'; return 124 ;; esac
     live_apply="$(printf '%s' "$live_apply" | jq -cs 'first(.[] | objects) // {}' 2>/dev/null || printf '{}')"
     if [ "$status" = 0 ] && printf '%s' "$live_apply" | jq -e '.success == true' >/dev/null 2>&1; then
       return 0
@@ -1415,32 +1480,62 @@ apply_podkop_config_locked() {
 
   local uci_applied=false reason="" live_apply='{}' desired_proxy=""
   local section_name="" active_tag="" podkop_node="" selection_mode="" enabled_count=0
-  if [ "$(get_manager_enabled)" != 1 ]; then
-    reason=manager_disabled
-  elif ! prepare_podkop_apply >/dev/null; then
+  local manager_enabled status=0
+  manager_enabled="$(get_manager_enabled)" || status=$?
+  if [ "$status" != 0 ]; then
     reason=prepare_failed
-  elif [ "$enabled_count" -eq 0 ]; then
-    # Podkop останавливает sing-box до проверки обязательных ссылок URLTest.
-    reason=no_enabled_servers
-  elif ! has_uci; then
-    reason=uci_unavailable
-  elif ! apply_podkop_links "$section_name" "$enabled_links"; then
-    if [ "$uci_applied" = true ]; then
-      reason=reload_failed
-    else
-      reason="${reason:-uci_failed}"
-    fi
-  elif ! has_podkop_cmd; then
-    reason=podkop_unavailable
+  elif [ "$manager_enabled" != 1 ]; then
+    reason=manager_disabled
   else
+    prepare_podkop_apply >/dev/null || status=$?
+    if [ "$status" != 0 ]; then
+      reason=prepare_failed
+    elif [ "$enabled_count" -eq 0 ]; then
+      # Podkop останавливает sing-box до проверки обязательных ссылок URLTest.
+      reason=no_enabled_servers
+    elif ! has_uci; then
+      reason=uci_unavailable
+    else
+      apply_podkop_links "$section_name" "$enabled_links" || status=$?
+      if [ "$status" != 0 ]; then
+        if [ "$uci_applied" = true ]; then
+          reason="${reason:-reload_failed}"
+        else
+          reason="${reason:-uci_failed}"
+        fi
+      elif ! has_podkop_cmd; then
+        reason=podkop_unavailable
+      fi
+    fi
+  fi
+  case "$status" in 124|137) reason=uci_timeout ;; esac
+
+  if [ -z "$reason" ]; then
     desired_proxy="$podkop_node"
-    select_podkop_proxy "$desired_proxy" || reason=selection_failed
-    (
-      exec 8>&-
-      /usr/bin/obhodiq refresh-latency >/tmp/obhodiq-auto-latency.log 2>&1 \
-        || obhodiq refresh-latency >/tmp/obhodiq-auto-latency.log 2>&1 \
-        || true
-    ) &
+    status=0
+    select_podkop_proxy "$desired_proxy" || status=$?
+    if [ "$status" = 0 ]; then
+      verify_podkop_config "podkop.$section_name" "$enabled_links" || status=$?
+    fi
+    if [ "$status" != 0 ]; then
+      if [ -n "$reason" ]; then
+        rm -f "$RUNTIME_DIR/podkop-applied"
+        case "$status" in 124|137) reason=uci_timeout ;; esac
+      elif [ "$status" = 124 ]; then
+        reason=api_timeout
+      else
+        reason=selection_failed
+      fi
+    fi
+
+    if [ -z "$reason" ] || [ "$reason" = selection_failed ]; then
+      (
+        exec 8>&-
+        /usr/bin/obhodiq refresh-latency >/tmp/obhodiq-auto-latency.log 2>&1 \
+          || obhodiq refresh-latency >/tmp/obhodiq-auto-latency.log 2>&1 \
+          || true
+      ) &
+    fi
   fi
 
   jq -n \

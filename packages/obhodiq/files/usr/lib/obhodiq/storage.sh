@@ -7,7 +7,7 @@ save_state_json() {
 }
 
 get_manager_enabled() {
-  value="$(config_get main enabled '1')"
+  value="$(config_get main enabled '1')" || return "$?"
   case "$value" in
     0|false|off|disabled) printf '%s\n' '0' ;;
     *) printf '%s\n' '1' ;;

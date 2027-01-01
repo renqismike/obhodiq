@@ -36,7 +36,7 @@ chmod 0755 \
 cat > "$WORK/backend/control/control" <<'EOF'
 Package: obhodiq
 Version: 0.2.0
-Depends: podkop, curl, jq, coreutils-base64
+Depends: podkop, curl, jq, coreutils-base64, coreutils-timeout
 Source: local
 Section: net
 Category: Network
