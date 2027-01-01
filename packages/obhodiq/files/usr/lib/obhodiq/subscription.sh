@@ -228,9 +228,20 @@ extract_hwid_limit_notice() {
 
 extract_links_from_json_config() {
   json_file="$1"
+  blocked_file="$2"
   tmp_items="$(mktemp)"
   field_sep="$(printf '\037')"
-  jq -r '
+  # В обычном объекте jq уже потерял повторные ключи. В потоке скаляр и пустой
+  # контейнер дают свой путь, а закрытие непустого — путь последнего дочернего элемента.
+  jq -nr --stream --slurpfile document "$json_file" '
+    def tls_paths:
+      inputs
+      | if length == 1 then .[0][:-1] else .[0] end
+      | if (.[0] | type) == "number" then . else [0] + . end
+      | select(length >= 2 and length <= 6)
+      | map(if type == "string" then ascii_downcase else . end)
+      | select(.[1] == "outbounds" and (length == 2 or
+          (.[3] == "streamsettings" and (length <= 5 or .[4] == "tlssettings"))));
     def supported_outbound:
       (
         .protocol == "vless"
@@ -253,23 +264,18 @@ extract_links_from_json_config() {
         or ($tag == "block-http")
         or ($tag == "api"));
 
-    (if type == "array" then . else [.] end)
+    ([tls_paths] | group_by(.) | map(select(length > 1) | .[0][:3]) | unique) as $duplicates
+    | $document[]
+    | if type == "array" then . else [.] end
     | to_entries[]
-    | .key as $profile
-    | .value
-    | select((.remarks // "") != "")
+    | select((.value.remarks // "") != "")
     | . as $cfg
-    | .outbounds[]?
+    | .value.outbounds // [] | to_entries[]
+    | [$cfg.key,"outbounds",.key] as $path
+    | .value
     | select(supported_outbound and (helper_tag | not))
-    | select(. != null)
-    | {
-        name: ($cfg.remarks // ""),
-        protocol,
-        tag,
-        settings,
-        streamSettings
-      }
-    | "\($profile) \(@json)"
+    | . + {name:$cfg.value.remarks, duplicate_tls:any($duplicates[]; . == $path or . == $path[:2])}
+    | "\($cfg.key) \(@json)"
   ' "$json_file" > "$tmp_items" 2>/dev/null || {
     rm -f "$tmp_items"
     return 1
@@ -282,27 +288,69 @@ extract_links_from_json_config() {
     case "$protocol" in
       vless)
         fields="$(
-          printf '%s' "$item" | jq -r '[
+          printf '%s' "$item" | jq -cr '
+          def lowercase_keys: with_entries(.key |= ascii_downcase);
+          def valid_fp:
+            . as $fp | type == "string" and
+            (["","chrome","firefox","edge","safari","360","qq","ios","android","random","randomized"]
+             | index($fp) != null);
+          def required($key):
+            has($key) and .[$key] != "" and .[$key] != null;
+          # Podkop декодирует весь URI до разбора параметров и делит ALPN по запятой.
+          def valid_alpn:
+            type == "string" and length > 0 and length <= 255 and . != "fromMitm"
+            and (split("/") | all(. == @uri));
+          def tls_options:
+            if type != "object" then {reason:"Некорректные настройки TLS"}
+            else
+              . as $original | lowercase_keys
+              | [if required("pinnedpeercertsha256") then "закрепление сертификата" else empty end,
+                 if required("verifypeercertbyname") then "проверка имени сертификата" else empty end] as $checks
+              | (.fingerprint | if type == "string" then ascii_downcase else . end) as $fp
+              | (.alpn | if . == null or . == "" then [] elif type == "string" then split(",") else . end) as $alpn
+              | if length != ($original | length) then {reason:"Неоднозначные настройки TLS"}
+                elif ($checks | length) > 0 then {reason:("Podkop не поддерживает TLS: " + ($checks | join(", ")))}
+                elif $fp != null and ($fp | valid_fp | not)
+                  then {reason:"Неподдерживаемый отпечаток клиента TLS"}
+                elif ($alpn | type) != "array" or ($alpn | all(valid_alpn) | not)
+                  then {reason:"Неподдерживаемый ALPN для TLS"}
+                else {serverName:.servername,fingerprint:$fp,alpn:($alpn | join(",") | @uri)} end
+            end;
+
+          # Xray сопоставляет ключи без учёта регистра. При коллизии нельзя выбирать последний блок.
+          [to_entries[] | select((.key | ascii_downcase) == "streamsettings") | .value] as $streams
+          | ($streams[0] // {}) as $raw
+          | ($raw | lowercase_keys) as $stream
+          | ($stream.security // "none" | ascii_downcase) as $security
+          | (if .duplicate_tls or ($streams | length) > 1 or ($raw | length) != ($stream | length) then {reason:"Неоднозначные настройки TLS"}
+             elif $security == "reality" then ($stream.realitysettings | {serverName,fingerprint,publicKey,shortId})
+             elif $security == "tls" or $stream.tlssettings != null then
+               ($stream.tlssettings | if . == null then {} else . end | tls_options
+                | if $security == "tls" then . else {reason} end)
+             else {} end) as $opts
+          | [
+            $opts.reason // "",
             .name // "",
             .settings.vnext[0].address // "",
             (.settings.vnext[0].port // "" | tostring),
             .settings.vnext[0].users[0].id // "",
             .settings.vnext[0].users[0].encryption // "none",
             .settings.vnext[0].users[0].flow // "",
-            .streamSettings.security // "none",
-            .streamSettings.network // "tcp",
-            (.streamSettings.realitySettings.serverName // .streamSettings.tlsSettings.serverName // ""),
-            .streamSettings.realitySettings.fingerprint // "",
-            .streamSettings.realitySettings.publicKey // "",
-            .streamSettings.realitySettings.shortId // "",
-            .streamSettings.tcpSettings.header.type // "",
-            (.streamSettings.wsSettings.path // .streamSettings.httpupgradeSettings.path // ""),
-            (.streamSettings.wsSettings.headers.Host // .streamSettings.httpupgradeSettings.host // ""),
-            .streamSettings.grpcSettings.serviceName // ""
-          ] | map(tostring) | join("\u001f")' 2>/dev/null
+            $security,
+            $stream.network // "tcp",
+            $opts.serverName // "",
+            $opts.fingerprint // "",
+            $opts.alpn // "",
+            $opts.publicKey // "",
+            $opts.shortId // "",
+            $stream.tcpsettings.header.type // "",
+            ($stream.wssettings.path // $stream.httpupgradesettings.path // ""),
+            ($stream.wssettings.headers.Host // $stream.httpupgradesettings.host // ""),
+            $stream.grpcsettings.serviceName // ""
+          ] | map(tostring | split("\n") | join("") | split("\u001f") | join("")) | join("\u001f")' 2>/dev/null
         )" || return 1
         [ -n "${fields:-}" ] || continue
-        IFS="$field_sep" read -r name address port user_id encryption flow security network sni fp pbk sid header_type path host service_name <<EOF
+        IFS="$field_sep" read -r tls_reason name address port user_id encryption flow security network sni fp alpn pbk sid header_type path host service_name <<EOF
 $fields
 EOF
         unset IFS
@@ -312,16 +360,30 @@ EOF
         fi
         [ -n "${address:-}" ] || continue
         [ "$address" = "0.0.0.0" ] && continue
+        # Для неподдерживаемого TLS не создаём даже временную ссылку без ограничений.
+        if [ -n "$tls_reason" ]; then
+          label="$(build_type_label vless "$network" tls true)"
+          jq -nc --arg name "$name" --arg transport "$network" --arg label "$label" --arg reason "$tls_reason" '
+            {name:$name,scheme:"vless",transport:$transport,security:"tls",type_label:$label,
+             unsupported:true,unsupported_reason:$reason,excluded:true,
+             url:"",link:"",group:"default",helper:false,maybe_unsupported:false,maybe_unsupported_reason:""}
+          ' >> "$blocked_file" || return 1
+          continue
+        fi
         link="vless://${user_id}@${address}:${port}?encryption=${encryption}&security=${security}&type=${network}"
         [ -n "${flow:-}" ] && link="${link}&flow=${flow}"
         [ -n "${sni:-}" ] && link="${link}&sni=${sni}"
-        [ -n "${fp:-}" ] && link="${link}&fp=${fp}"
+        [ "$security" = "reality" ] && [ -n "${fp:-}" ] && link="${link}&fp=${fp}"
         [ -n "${pbk:-}" ] && link="${link}&pbk=${pbk}"
         [ -n "${sid:-}" ] && link="${link}&sid=${sid}"
         [ -n "${header_type:-}" ] && [ "$header_type" != "none" ] && link="${link}&headerType=${header_type}"
         [ -n "${path:-}" ] && link="${link}&path=${path}"
         [ -n "${host:-}" ] && link="${link}&host=${host}"
         [ -n "${service_name:-}" ] && link="${link}&serviceName=${service_name}"
+        if [ "$security" = "tls" ]; then
+          [ -n "$fp" ] && link="${link}&fp=${fp}"
+          [ -n "$alpn" ] && link="${link}&alpn=${alpn}"
+        fi
         printf '%s %s#%s\n' "$profile" "$link" "$name"
         ;;
       vmess)
@@ -875,8 +937,8 @@ publish_subscription() (
 )
 
 parse_subscription() (
-  local excluded_tmp="" tmp_list="" tmp_dedup="" parsed_tmp="" tmp_items="" prev_file="" decoded_file="" json_file="" json_links_file=""
-  trap 'rm -f "$excluded_tmp" "$tmp_list" "$tmp_dedup" "$parsed_tmp" "$tmp_items" "$prev_file" "$decoded_file" "$json_file" "$json_links_file"' EXIT
+  local blocked_file="" excluded_tmp="" tmp_list="" tmp_dedup="" parsed_tmp="" tmp_items="" prev_file="" decoded_file="" json_file="" json_links_file=""
+  trap 'rm -f "$blocked_file" "$excluded_tmp" "$tmp_list" "$tmp_dedup" "$parsed_tmp" "$tmp_items" "$prev_file" "$decoded_file" "$json_file" "$json_links_file"' EXIT
   # refresh-apply вызывает парсер в цепочке &&, поэтому set -e не останавливает его при сбое.
   parse_failed() {
     set_subscription_error "Ошибка подписки: не удалось разобрать список серверов"
@@ -891,6 +953,7 @@ parse_subscription() (
     return 1
   }
 
+  blocked_file="$(mktemp)" || parse_failed
   prev_file="$(mktemp)" || parse_failed
   cp "$PARSED_FILE" "$prev_file" || parse_failed
   previous_source_url="$(jq -r '.source_url // ""' "$prev_file" 2>/dev/null || printf '')"
@@ -923,7 +986,7 @@ parse_subscription() (
     if jq -e 'type == "object" and (.links | type == "array")' "$json_file" >/dev/null; then
       jq -r '.links[] | strings | select(contains("\n") | not)' "$json_file" > "$json_links_file" || parse_failed
     else
-      extract_links_from_json_config "$json_file" > "$json_links_file" || parse_failed
+      extract_links_from_json_config "$json_file" "$blocked_file" > "$json_links_file" || parse_failed
       source_links_from_json='true'
     fi
     parse_input_file="$json_links_file"
@@ -1013,7 +1076,7 @@ parse_subscription() (
     esac
   done < "$parse_input_file"
 
-  if [ "${count:-0}" -le 0 ] 2>/dev/null; then
+  if [ "${count:-0}" -le 0 ] && [ ! -s "$blocked_file" ]; then
     if [ "$source_url_changed" = "1" ]; then
       jq -n \
         --arg source_url "$source_url" \
@@ -1041,7 +1104,8 @@ parse_subscription() (
   fi
 
   tmp_dedup="$(mktemp)" || parse_failed
-  jq -es --argjson count "$count" --rawfile previous "$prev_file" --rawfile excluded "$EXCLUDED_FILE" '
+  jq -es --argjson count "$count" --slurpfile blocked "$blocked_file" \
+    --argjson xray "$source_links_from_json" --rawfile previous "$prev_file" --rawfile excluded "$EXCLUDED_FILE" '
     if length != $count then error("Неполный список серверов") else . end |
     def transport_rank:
       if .transport == "tcp" then 50
@@ -1063,6 +1127,25 @@ parse_subscription() (
 
     def read_array:
       if type == "array" then . else [] end;
+
+    # Изменение fp/alpn не меняет узел. При нескольких вариантах нужен точный URI.
+    def tls_key:
+      split("&") | map(select(startswith("fp=") or startswith("alpn=") | not)) | join("&");
+    def tls_groups:
+      map(select(type == "string" and startswith("vless://") and contains("&security=tls&")))
+      | unique | group_by(tls_key)
+      | INDEX(.[0] | tls_key);
+    def tls_updates($old; $saved):
+      if $xray then
+        ($old | map(.url) | tls_groups) as $known
+        | ($saved | map(if type == "string" then . else .url? end) | tls_groups) as $disabled
+        | map(.url) | tls_groups | to_entries
+        | map(select(.value | length == 1)
+            | ($known[.key] // $disabled[.key] // []) as $from
+            | select(($from | length) == 1 and $from[0] != .value[0])
+            | {key:$from[0],value:.value[0]})
+        | from_entries
+      else {} end;
 
     # У старых исключений есть только URL. Имя можно восстановить до замены servers.json.
     def migrate_exclusion($old; $current):
@@ -1088,18 +1171,26 @@ parse_subscription() (
     | map(min_by([-(server_score), .url]))
     | unique_by([.url, .name])
     | . as $current
-    | ($stored | map(migrate_exclusion($servers; $current))) as $saved
+    | tls_updates($servers; $stored) as $updates
+    | ($servers | map(select(.url | type == "string" and length > 0) | .url = ($updates[.url] // .url))) as $previous_servers
+    | ($stored | map(
+        if type == "string" then ($updates[.] // .)
+        elif type == "object" and (.url | type == "string") then .url = ($updates[.url] // .url)
+        else empty end
+        | migrate_exclusion($previous_servers; $current))) as $saved
     | group_by(.url)
     | map(
         .[0].url as $url
-        | ($servers | map(select(.url == $url))) as $old
+        | ($previous_servers | map(select(.url == $url))) as $old
         | (length == 1) as $single
         | .[]
         | .name as $name
         | (if $single and ($old | length) == 1 then $old[0]
            else first($old[] | select(.name == $name)) // null end) as $prev
         | del(.profile)
-        | .previous_id = $prev.id
+        | .previous_id = (if .unsupported or $prev.unsupported or $prev.excluded
+            or ($xray and .scheme == "vless" and .security == "tls" and $prev.name != .name)
+            then null else $prev.id end)
         | .group = ($prev.group // "default")
         | .excluded = (.unsupported or
             (if $prev then $prev.excluded == true
@@ -1107,6 +1198,8 @@ parse_subscription() (
                any($saved[]; . == {url:$url,name:$name})
              end))
       )
+    # У заблокированных профилей нет URI. Они не участвуют в сопоставлении и дедупликации.
+    | . + $blocked
     | to_entries
     | map(
         .value + {
@@ -1127,6 +1220,9 @@ parse_subscription() (
   ' "$tmp_dedup" > "$parsed_tmp" || parse_failed
   with_podkop_apply_lock publish_subscription || parse_failed
   parse_subscription_meta
+  if [ "$source_links_from_json" = true ]; then
+    write_podkop_apply_script >/dev/null || parse_failed
+  fi
   clear_subscription_error
   log_msg "subscription parsed"
 )

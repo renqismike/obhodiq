@@ -58,9 +58,9 @@ set_active_server() {
   init_storage_files
 
   server_id="$1"
-  server_json="$(jq -c --arg id "$server_id" '.servers[] | select(.id == $id)' "$PARSED_FILE")"
+  server_json="$(jq -c --arg id "$server_id" '.servers[] | select(.id == $id and .unsupported != true)' "$PARSED_FILE")"
   [ -n "${server_json:-}" ] || {
-    log_msg "server not found: $server_id"
+    log_msg "Сервер не найден или не поддерживается"
     return 1
   }
 
@@ -131,7 +131,7 @@ set_server_excluded() {
   tmp_file="$(mktemp)"
 
   jq --arg id "$server_id" --argjson excluded "$excluded_flag" '
-    .servers |= map(if .id == $id then .excluded = $excluded else . end)
+    .servers |= map(if .id == $id then .excluded = (.unsupported == true or $excluded) else . end)
   ' "$PARSED_FILE" > "$tmp_file"
   mv "$tmp_file" "$PARSED_FILE"
 

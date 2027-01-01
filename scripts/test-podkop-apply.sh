@@ -539,4 +539,29 @@ if PATH="/tmp/fault:$PATH" /usr/bin/obhodiq refresh-apply >/dev/null; then exit 
 /usr/bin/obhodiq refresh-apply >/dev/null
 jq -e '.applied and .enabled_count == 2' "$PODKOP_APPLY_RESULT_FILE" >/dev/null
 echo "OK parser failure and retry"
+
+# Проверяем весь путь от JSON до UCI, включая смену номера и пустой экспорт.
+jq -n '[{remarks:"A",outbounds:[{protocol:"vless",
+  settings:{vnext:[{address:"node.example",port:443,users:[{id:"test"}]}]},
+  streamSettings:{security:"tls",tlsSettings:{fingerprint:"chrome"}}}]}]' >/tmp/response
+/usr/bin/obhodiq refresh-apply >/dev/null
+/usr/bin/obhodiq set-active srv-1 >/dev/null
+/usr/bin/obhodiq set-mode manual >/dev/null
+jq '.[0].outbounds[0].streamSettings.tlsSettings.fingerprint = "firefox"
+  | . + [ (.[0] | .remarks="B" | .outbounds[0].settings.vnext[0].address="a.example") ]' /tmp/response >/tmp/next
+mv /tmp/next /tmp/response
+/usr/bin/obhodiq refresh-apply >/dev/null
+[ "$(uci get obhodiq.main.active_server_id)" = srv-2 ]
+[ "$(uci get obhodiq.main.selection_mode)" = manual ]
+[ "$(cat /tmp/selected)" = main-2-out ]
+jq -e '.name == "A" and .id == "srv-2" and (.url | endswith("&fp=firefox"))' "$STATE_FILE" >/dev/null
+base="$(snapshot)"
+jq 'map(.outbounds[0].streamSettings.tlsSettings.verifyPeerCertByName="verify.example")' /tmp/response >/tmp/next
+mv /tmp/next /tmp/response
+if /usr/bin/obhodiq refresh-apply >/dev/null; then exit 1; fi
+[ "$(snapshot)" = "$base" ]
+[ "$(uci get obhodiq.main.selection_mode)" = auto ]
+jq -e '.enabled_servers == [] and .source.server == null' "$PODKOP_FILE" >/dev/null
+jq -e '.reason == "no_enabled_servers" and .uci_applied == false' "$PODKOP_APPLY_RESULT_FILE" >/dev/null
+echo "OK TLS selection and blocked update"
 TEST

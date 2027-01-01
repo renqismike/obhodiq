@@ -124,6 +124,7 @@ select_best_server() {
     jq -r --slurpfile latency "$LATENCY_FILE" --slurpfile podkop "$PODKOP_FILE" '
       [
         .servers[] as $server
+        | select($server.unsupported != true and $server.excluded != true)
         | ($podkop[0].enabled_servers // [] | map(select(.id == $server.id)) | first) as $enabled
         | select($enabled != null)
         | select(($latency[0][$enabled.tag] // null) != null)
