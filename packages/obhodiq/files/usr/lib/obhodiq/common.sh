@@ -80,7 +80,16 @@ config_get() {
   option="$2"
   default_value="${3:-}"
 
-  if has_uci; then
+  if has_uci && [ -n "${apply_uci_timeout:-}" ]; then
+    local status current key="$CONFIG_NAME.$section.$option"
+    value="$(timeout -k 1 "$apply_uci_timeout" "$UCI_BIN" -q get "$key")" || {
+      status=$?
+      [ "$status" = 1 ] || return "$status"
+      current="$(timeout -k 1 "$apply_uci_timeout" "$UCI_BIN" -q show "$CONFIG_NAME.$section")" || return "$?"
+      if printf '%s\n' "$current" | grep -Fq "$key="; then return 1; fi
+      value=""
+    }
+  elif has_uci; then
     value="$("$UCI_BIN" -q get "$CONFIG_NAME.$section.$option" 2>/dev/null || true)"
   else
     value=""
