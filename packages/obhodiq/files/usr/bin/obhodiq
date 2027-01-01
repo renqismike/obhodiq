@@ -176,10 +176,10 @@ case "$cmd" in
     set_server_excluded "$2" false
     ;;
   export-active)
-    export_active_server
+    with_podkop_apply_lock export_active_server
     ;;
   sync-podkop)
-    sync_podkop_export
+    with_podkop_apply_lock sync_podkop_export
     ;;
   write-podkop-apply)
     write_podkop_apply_script
